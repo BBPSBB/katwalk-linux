@@ -1,13 +1,13 @@
 // katwalk-linux shared-memory contract.
 //
-// One header, four regions, shared between three processes:
+// Regions shared between three processes:
 //   - katwalkd            (Python daemon)  writes katwalk/input, reads katwalk/poses
 //   - the OpenXR layer     (this .so)       reads  katwalk/input + katwalk/hud,
 //                                           writes  katwalk/poses + katwalk/laser
 //   - the overlay          (Python)         writes katwalk/hud, reads katwalk/poses + katwalk/laser
 //
 // Layout rules (so the Python `struct` mirror in katwalk/io/shm.py stays in sync):
-//   - every field is 4 bytes (uint32_t or float); no padding, no 64-bit fields.
+//   - original regions use 4-byte fields. buttons-v1 starts with a uint64_t generation.
 //   - append-only: never reorder or resize an existing field. Add new fields at the end
 //     and bump the region's own seq semantics if a consumer must detect the change.
 //
@@ -19,11 +19,13 @@
 
 #include <stdint.h>
 
-// HUD framebuffer geometry. Matches W, H in katwalk/overlay.py. If those change, change here
-// and rebuild the layer; the overlay validates w/h against the header at attach time.
+// The wrist and private calibration room use the same header with separate
+// fixed RGBA8 dimensions. Match katwalk/overlay.py and katwalk/overlay_xr.py.
 #define KATWALK_HUD_W       512
 #define KATWALK_HUD_H       304
 #define KATWALK_HUD_BYTES   (KATWALK_HUD_W * KATWALK_HUD_H * 4)  // RGBA8
+#define KATWALK_ROOM_W      1280
+#define KATWALK_ROOM_H      800
 
 // HUD anchor space (which tracked thing the quad rides).
 #define KATWALK_ANCHOR_OFF   0u
@@ -41,6 +43,10 @@
 
 // katwalk/input : daemon -> layer. EXISTING region; layout frozen (retired consumers
 // read the same struct). x,y in [-1,1] stick space; seq bumps every write.
+// buttons bit 0 holds sprint. Bit 1 is jump. While held, bits 2..4 select
+// left stick, right stick, left X, left Y, right A, right B (6 and 7 reserved).
+#define KATWALK_SPRINT_HELD 1u
+#define KATWALK_SPRINT_INDEX(buttons) (((buttons) >> 2) & 7u)
 struct KatInput {
     float    x;
     float    y;
@@ -48,20 +54,20 @@ struct KatInput {
     uint32_t seq;
 };
 
-// katwalk/hud : overlay -> layer. This header is immediately followed by KATWALK_HUD_BYTES of
+// katwalk/hud : overlay -> layer. This header is immediately followed by w * h * 4 bytes of
 // RGBA8 pixels in the same mapping. Torn-read guard: the overlay writes seq_start, then the
 // pixels + fields, then sets seq_end == seq_start; the layer copies pixels only when it sees a
 // new seq with seq_start == seq_end.
 struct KatHud {
     uint32_t seq_start;
-    uint32_t w;            // == KATWALK_HUD_W
-    uint32_t h;            // == KATWALK_HUD_H
+    uint32_t w;            // checked against the selected surface
+    uint32_t h;
     uint32_t visible;      // 0/1: append the quad this frame
     uint32_t anchor;       // KATWALK_ANCHOR_*
     float    width_m;      // quad width in meters (height derived from w/h aspect)
     float    transform[12];// 3x4 [R|t] quad pose relative to the anchor space, row-major
     uint32_t seq_end;
-    // uint8_t rgba[KATWALK_HUD_BYTES] follows here in the mapping.
+    // uint8_t rgba[w * h * 4] follows here in the mapping.
 };
 
 #define KATWALK_HUD_MAP_BYTES ((uint32_t)sizeof(struct KatHud) + KATWALK_HUD_BYTES)
@@ -90,6 +96,17 @@ struct KatLaser {
     float    x;
     float    y;
     uint32_t on_panel; // 1 while the ray currently intersects the quad
+};
+
+// buttons-v1: preserve edges between overlay polls. Moves still use katwalk/laser.
+// Writer holds an exclusive flock for the session. A zero generation is inactive.
+// Head starts at 0. Sequence s is published in slots[(s - 1) % capacity] before head.
+#define KATWALK_BUTTON_CAPACITY 32u
+struct KatButtons {
+    uint64_t generation;
+    uint32_t head;
+    uint32_t capacity;
+    KatLaser slots[KATWALK_BUTTON_CAPACITY];
 };
 
 #endif // KATWALK_SHM_H

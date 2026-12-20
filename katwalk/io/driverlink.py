@@ -2,7 +2,8 @@
 
 Layout (little-endian, matches `struct KatInput` in openxr-driver/src/katwalk_shm.h):
     float x, float y, uint32 buttons, uint32 seq         # 16 bytes
-buttons: bit0 = sprint, bit1 = jump.
+buttons: bit 0 = sprint, bit 1 = jump. While sprinting, bits 2-4 hold the
+profile's button code minus one, so a plain sprint bit remains left click.
 
 We mirror the stick to TWO files so every consumer can read it:
   - $XDG_RUNTIME_DIR/katwalk/input  - the native OpenVR driver (runs in vrserver)
@@ -12,12 +13,15 @@ We mirror the stick to TWO files so every consumer can read it:
 
 from __future__ import annotations
 
-import mmap
 import os
 import struct
 from pathlib import Path
 
+from ..tuning import valid_sprint_button
+from .transport import SharedMap, open_shared
+
 SIZE = 16
+OPENXR_INPUT = Path("/tmp/katwalk/input")
 
 
 def input_path() -> Path:
@@ -28,7 +32,7 @@ def input_path() -> Path:
 
 def input_paths() -> list[Path]:
     """All paths the stick is mirrored to (deduplicated, order-preserving)."""
-    paths = [input_path(), Path("/tmp") / "katwalk" / "input"]
+    paths = [input_path(), OPENXR_INPUT]
     seen: set[str] = set()
     out: list[Path] = []
     for p in paths:
@@ -41,41 +45,40 @@ def input_paths() -> list[Path]:
 
 class StickWriter:
     def __init__(self):
-        self._maps: list[mmap.mmap] = []
-        self._files = []
+        self._maps: dict[Path, SharedMap] = {}
         for p in input_paths():
             try:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                with open(p, "ab") as f:  # ensure the file is at least SIZE bytes
-                    if f.tell() < SIZE:
-                        f.write(b"\x00" * (SIZE - f.tell()))
-                fh = open(p, "r+b")
-                self._files.append(fh)
-                self._maps.append(mmap.mmap(fh.fileno(), SIZE))
-            except Exception:
+                self._maps[p] = open_shared(p, SIZE, write=True)
+            except OSError:
                 pass  # one path failing must not kill the rest
         self._seq = 0
 
     def write(
-        self, x: float, y: float, sprint: bool = False, jump: bool = False
-    ) -> None:
+        self, x: float, y: float, sprint: bool = False, jump: bool = False,
+        *, sprint_button: int = 1,
+    ) -> bool:
         self._seq = (self._seq + 1) & 0xFFFFFFFF
-        btn = (1 if sprint else 0) | (2 if jump else 0)
+        btn = 2 if jump else 0
+        if sprint and valid_sprint_button(sprint_button) and sprint_button:
+            btn |= 1 | ((int(sprint_button) - 1) << 2)
         data = struct.pack("<ffII", float(x), float(y), btn, self._seq)
-        for m in self._maps:
+        delivered = False
+        for path, m in self._maps.items():
             try:
+                if not m.current():
+                    m.close()
+                    m = open_shared(path, SIZE, write=True)
+                    self._maps[path] = m
                 m[:SIZE] = data
-            except Exception:
+                if path == OPENXR_INPUT:
+                    delivered = True
+            except (OSError, ValueError):
                 pass
+        return delivered
 
     def close(self) -> None:
-        for m in self._maps:
+        for m in self._maps.values():
             try:
                 m.close()
-            except Exception:
-                pass
-        for f in self._files:
-            try:
-                f.close()
             except Exception:
                 pass

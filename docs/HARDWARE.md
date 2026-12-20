@@ -1,50 +1,49 @@
-# KAT Walk C2+ ("plusE") - hardware model
+# What the treadmill sends to your PC
 
-How the unit is built and behaves. The protocol decoding in `PLUSE-PROTOCOL.md` fits this model.
+One USB cable connects the base to your PC. Linux can show three devices
+on that cable, even if you only own one treadmill.
 
-## Parts
+| Part | What you’ll see on Live |
+| --- | --- |
+| Receiver | The direction you’re facing, which foot is on the deck, and the battery level of each shoe and the direction sensor |
+| Seat (Vehicle Hub) | Whether the seat is up or down and roughly how much battery it has left |
+| Armband | Heart rate and battery level |
 
-| Part | Power | Link | Role | USB device |
-|------|-------|------|------|------------|
-| **Base** (stationary platform you stand on) | mains, always on | **USB** (the device the PC sees) | wireless receiver for everything else; has a vibration motor (haptics out) | the hub `2109:2822` exposing 3 HID interfaces |
-| **Rotating base** (waist ring, turns as you turn in place) | battery, sleeps | wireless to base | body heading / facing direction | carried inside the `c4f4:3f12` receiver stream |
-| **Shoes** (one per foot) | battery, sleeps | wireless to base | optical sensor on each sole, 2D motion (fwd/back/strafe + speed) | carried inside the `c4f4:3f12` receiver stream |
-| **Seat addon** (optional) | battery | wireless to base | fold-down seat; sit instead of run | `c4f4:bf12` "position" (Vehicle Hub) |
-| **Armband** (optional addon) | battery, sleeps | wireless to base | heart rate only, not used for locomotion | `c4f4:bf13` "armband" |
+The receiver handles both shoes and the sensor on the waist ring.
+You never need to set up the shoes separately in the app.
 
-The `c4f4:3f12` "receiver" is the aggregator: it carries the body heading and both feet in one
-stream, and it is the device you read for locomotion. `bf12` is the seat / Vehicle Hub, `bf13` is
-the armband.
+## Device detection
 
-## Locomotion model
+Most people can skip this step. If KAT Walk finds a part it doesn’t
+recognize, you’ll see **Identify device…** under **Setup → Treadmill**.
 
-- **Body heading** (from the receiver) is which direction the player faces.
-- **Shoes** (optical) give whether the player is moving forward, sideways, or backward, and how
-  fast: the optical slip of the grounded foot on the deck is the movement velocity.
-- Combined: direction is the body heading plus the foot-slip angle, speed is the foot-slip
-  magnitude. See `PLUSE-PROTOCOL.md` for the frame layout and `katwalk/locomotion.py` for the model.
+1. Finish calibration or stop your session, then choose **Identify device…**.
+2. Select the matching part. If you’re unsure, leave it unassigned.
+3. Choose **Save**. You can reopen **Identify device…** to change your choice.
 
-## Sleep behavior (the #1 capture constraint)
+In this example, KAT Walk already found the receiver and seat. It only
+asks about the armband.
 
-Everything except the base is battery-powered and sleeps when idle. So:
+![Example of identifying an armband in Setup](identify.png)
 
-- An idle rig streams little or nothing. The shoes and rotating base must be awake and moving to
-  produce data.
-- They wake on motion and sleep after a timeout, so captures of an idle rig come out empty or
-  intermittent.
-- This wireless sleep behavior is also a plausible contributor to the idle USB `-71` flapping in
-  `USB-NOISE-FIX.md`.
+KAT Walk remembers the choice by serial number. If the device has no
+serial number, its USB name and product ID must be enough to tell it apart.
 
-## Base outputs
+If you identified the receiver yourself, KAT Walk can read its sensors
+but can’t verify which USB connection to reset. If you need to reconnect
+it, unplug the base’s USB cable and plug it back in.
 
-- **LED:** a single blue LED, brightness only (no RGB, no color). The command to set its
-  brightness has not been worked out yet.
-- **Vibration motor:** in the base, driven by the `0xA1` vendor OUTPUT command (intensity is a
-  big-endian 16-bit value); `0xA0` stops it and is also the sleep command. See `PLUSE-PROTOCOL.md`.
+If **nothing** shows up, check the base power and the USB cable, then
+choose **Check Again**. The app can only identify devices that Linux can see.
 
-## Priorities
+## How movement works
 
-1. Body heading + shoes (movement): the locomotion core.
-2. Vibration motor (haptics out): nice to have.
-3. Seat state: optional.
-4. Armband (HR): not gameplay-relevant.
+Slide your foot backward on the deck and your character walks forward.
+The waist ring tells KAT Walk which way your body is pointing. Your headset
+tells it which way you’re looking. With head-relative movement selected in
+the game, you can look to the side and still walk straight ahead.
+
+If walking straight feels off, try [calibrating your stride](PLAY.md#calibrate-in-vr).
+For dropped signals, see [connection help](SETUP.md#troubleshooting).
+
+[USB reports for developers](PLUSE-PROTOCOL.md) · [Movement calculations](../katwalk/core/locomotion.py)

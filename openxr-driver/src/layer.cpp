@@ -1,8 +1,5 @@
-// katwalk-linux OpenXR API layer - injects treadmill locomotion into ANY OpenXR game, and
-// (being migrated) draws the katwalk HUD as an OpenXR composition-layer quad so the wrist
-// overlay works without SteamVR/OpenVR. See docs/OPENXR-HUD-MIGRATION.md for the full plan;
-// the HUD code lives in namespace `hud` below. P1 = a static test quad; live frames + input
-// come in later phases.
+// The KAT Walk OpenXR layer combines treadmill movement with controller input.
+// In Vulkan sessions it also draws the wrist panel. See openxr-driver/README.md.
 //
 // Why this exists: OpenXR has no treadmill concept. A game reads its movement from the
 // hand controller's thumbstick action (e.g. /actions/.../in/thumbstick bound to
@@ -20,17 +17,21 @@
 //   2. Hook xrGetActionStateVector2f - when the game reads one of those actions, overlay
 //      our walk vector by greatest-absolute-value per axis. When we're not walking we
 //      touch nothing, so the real stick keeps working.
+//   3. Sample sprint at xrSyncActions and combine its selected click with the
+//      game's active Boolean action. Only a change of the merged state is an edge.
 //
 // Input comes from katwalkd via a shared-memory file:
 //   $XDG_RUNTIME_DIR/katwalk/input  ->  struct { float x, y; uint32 buttons, seq; }
 //
-// Safe by construction: if the treadmill isn't running the shm file is absent, readWalk()
-// returns false, and every call is a pure pass-through. Set DISABLE_KATWALK_XR_LAYER=1 to
+// Only advancing, recent samples override controller input. A stale file is ignored.
+// Set DISABLE_KATWALK_XR_LAYER=1 to
 // turn the layer off entirely (also honored by the loader via the manifest).
 //
 // Build: make   (needs a C++ toolchain)  ->  bin/libkatwalk_xr_layer.so
 
 #define XR_USE_GRAPHICS_API_VULKAN
+#define XR_USE_TIMESPEC
+#include <ctime>
 #include <vulkan/vulkan.h>
 
 #include <openxr.h>
@@ -38,6 +39,11 @@
 #include <openxr_loader_negotiation.h>
 
 #include "katwalk_shm.h"
+#include "transport.h"
+
+#ifdef KATWALK_SOURCE_HASH
+[[gnu::used]] static const char sourceIdentity[] = "KATWALK_SOURCE_SHA256=" KATWALK_SOURCE_HASH;
+#endif
 
 #ifndef KATWALK_VERSION
 #define KATWALK_VERSION "0.0.0-dev"  // normally injected by the Makefile from katwalk/__init__.py
@@ -47,15 +53,18 @@
 // field drift must fail the BUILD, not corrupt the bridge at runtime.
 static_assert(sizeof(KatInput) == 16, "KatInput layout drifted");
 static_assert(sizeof(KatHud)   == 76, "KatHud layout drifted");
+static_assert(sizeof(KatButtons) == 784, "KatButtons layout drifted");
 static_assert(sizeof(KatLaser) == 24, "KatLaser layout drifted");
 static_assert(sizeof(KatPoses) == 168, "KatPoses layout drifted");
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -76,61 +85,43 @@ static_assert(sizeof(KatPoses) == 168, "KatPoses layout drifted");
 
 namespace {
 
+std::string g_sharedDir = transport::sharedDir;
+bool g_calibrating = false;
+
 // ---- one-time diagnostic log (so a Proton-sandboxed run can be debugged afterwards) ----
 std::mutex g_logmtx;
+FILE *g_log = nullptr;
+bool g_logTried = false;
 void layer_log(const std::string &msg) {
-    static FILE *f = nullptr;
-    static bool  tried = false;
     std::lock_guard<std::mutex> lk(g_logmtx);
-    if (!tried) {
-        tried = true;
-        // /tmp/katwalk FIRST: it is the one dir we bind-mount RW into the game's pressure-vessel
-        // sandbox (via PRESSURE_VESSEL_FILESYSTEMS_RW), so the log reaches the HOST. The sandbox's
-        // own $XDG_RUNTIME_DIR is private and invisible from outside, so it is only a fallback.
-        ::mkdir("/tmp/katwalk", 0777);
-        char p_xdg[256] = {0}, p_run[64] = {0};
-        const char *xdg = std::getenv("XDG_RUNTIME_DIR");
-        if (xdg && *xdg) std::snprintf(p_xdg, sizeof(p_xdg), "%s/katwalk/xr-layer.log", xdg);
-        std::snprintf(p_run, sizeof(p_run), "/run/user/%u/katwalk/xr-layer.log", (unsigned)getuid());
-        const char *cands[] = { "/tmp/katwalk/xr-layer.log", p_xdg[0] ? p_xdg : nullptr, p_run };
-        for (const char *c : cands) { if (c && !f) f = std::fopen(c, "a"); }
+    if (!g_logTried) {
+        g_logTried = true;
+        // Prefer the host-visible directory inside pressure-vessel.
+        auto dirs = g_calibrating ? std::array<std::string, 3>{"", "", g_sharedDir}
+                                  : transport::paths();
+        std::swap(dirs.front(), dirs.back());
+        for (const auto &dir : dirs) {
+            int fd = transport::openFile(dir, "xr-layer.log", O_WRONLY | O_APPEND | O_CREAT);
+            if (fd < 0) continue;
+            g_log = fdopen(fd, "a");
+            if (g_log) break;
+            ::close(fd);
+        }
     }
-    if (f) { std::fprintf(f, "%s\n", msg.c_str()); std::fflush(f); }
+    if (g_log) {
+        std::fprintf(g_log, "%s\n", msg.c_str());
+        std::fflush(g_log);
+    }
 }
 
-// ---- shared-memory input (written by katwalkd) ---- struct KatInput lives in katwalk_shm.h
-int                g_fd  = -1;
-volatile KatInput *g_map = nullptr;
-constexpr float    DEADZONE = 0.05f;   // below this magnitude we pass the real stick through
+transport::Stick g_stick;
+std::array<std::string, 3> g_stickDirs;
+std::mutex g_stickMutex;
 
-bool openShm() {
-    // pressure-vessel may rewrite XDG_RUNTIME_DIR, so also try the canonical
-    // /run/user/<uid> (bind-mounted into the sandbox) and the driver's /tmp fallback.
-    std::string cands[3]; int n = 0;
-    const char *xdg = std::getenv("XDG_RUNTIME_DIR");
-    if (xdg && *xdg) cands[n++] = std::string(xdg) + "/katwalk/input";
-    { char b[64]; std::snprintf(b, sizeof(b), "/run/user/%u/katwalk/input", (unsigned)getuid()); cands[n++] = b; }
-    cands[n++] = "/tmp/katwalk/input";
-    for (int i = 0; i < n; ++i) {
-        int fd = ::open(cands[i].c_str(), O_RDONLY);
-        if (fd < 0) continue;
-        void *m = mmap(nullptr, sizeof(KatInput), PROT_READ, MAP_SHARED, fd, 0);
-        if (m != MAP_FAILED) { g_fd = fd; g_map = static_cast<volatile KatInput *>(m);
-                               layer_log("shm opened: " + cands[i]); return true; }
-        ::close(fd);
-    }
-    return false;
-}
-
-// Returns true and fills x,y in [-1,1] when the treadmill says we're moving.
-bool readWalk(float &x, float &y) {
-    if (!g_map && !openShm()) return false;
-    float vx = g_map->x, vy = g_map->y;
-    if (vx < -1.f) vx = -1.f; else if (vx > 1.f) vx = 1.f;
-    if (vy < -1.f) vy = -1.f; else if (vy > 1.f) vy = 1.f;
-    if (vx * vx + vy * vy < DEADZONE * DEADZONE) return false;
-    x = vx; y = vy;
-    return true;
+bool readWalk(float &x, float &y, uint32_t *buttons = nullptr) {
+    if (g_calibrating) return false;
+    std::lock_guard<std::mutex> guard(g_stickMutex);
+    return g_stick.read(x, y, transport::Clock::now(), g_stickDirs, buttons);
 }
 
 // ---- per-process dispatch (games use exactly one instance; a single table is enough) ----
@@ -163,17 +154,240 @@ struct Dispatch {
     PFN_xrCreateActionSpace                 nextCreateActionSpace = nullptr;
     PFN_xrLocateSpace                       nextLocateSpace     = nullptr;
     PFN_xrGetActionStateBoolean             nextGetBool         = nullptr;
+    PFN_xrEnumerateBoundSourcesForAction    nextSources         = nullptr;
+    PFN_xrDestroyAction                    nextDestroyAction   = nullptr;
+    PFN_xrDestroyActionSet                 nextDestroySet      = nullptr;
+    PFN_xrConvertTimespecTimeToTimeKHR     nextConvertTime     = nullptr;
+    PFN_xrWaitFrame                        nextWaitFrame       = nullptr;
     XrInstance instance  = XR_NULL_HANDLE;
     XrPath rightHand = XR_NULL_PATH;
 };
 Dispatch              g;
 std::mutex            g_mtx;
-// HUD is ON by default (the wrist overlay is the product); set KATWALK_NO_HUD=1 to make the
-// layer pure locomotion injection with ZERO effect on the game's frames (no hooks, no Vulkan,
-// no swapchain, no per-frame work). Decided once at instance creation.
+// KATWALK_NO_HUD=1 disables composition and Vulkan setup, keeping locomotion.
 bool                  g_hudEnabled = false;
 std::set<XrAction>    g_leftThumb;    // actions bound to the LEFT hand thumbstick/trackpad
 std::set<XrAction>    g_rightThumb;   // ... and the RIGHT (so we never inject into turning)
+
+// game-v1 is separate from the pose stream so that games without a Vulkan
+// HUD still get profiles. Only the live session owns the exclusive file lock.
+// The receiver acknowledges the generation after neutralizing the old input.
+struct GameRecord {
+    uint64_t generation, frame, acknowledged;
+    char name[XR_MAX_APPLICATION_NAME_SIZE];
+};
+static_assert(sizeof(GameRecord) == 152);
+
+struct GameSession {
+    XrSession session = XR_NULL_HANDLE;
+    int fd = -1;
+    GameRecord *record = nullptr;
+    uint64_t generation = 0;
+    std::string name;
+    transport::Clock::time_point retry{};
+
+    void frame(XrSession current) {
+        if (g_calibrating || (session && session != current)) return;
+        if (!record) {
+            auto now = transport::Clock::now();
+            if (now < retry) return;
+            record = transport::mapOutput<GameRecord>("game-v1", &fd, g_sharedDir);
+            if (!record) {
+                retry = now + transport::freshness;
+                return;
+            }
+            session = current;
+            generation = now.time_since_epoch().count();
+            if (!generation) generation = 1;
+            __atomic_store_n(&record->generation, 0, __ATOMIC_SEQ_CST);
+            record->acknowledged = record->frame = 0;
+            std::memset(record->name, 0, sizeof(record->name));
+            if (name.size() < sizeof(record->name))
+                std::memcpy(record->name, name.data(), name.size());
+            __atomic_store_n(&record->generation, generation, __ATOMIC_RELEASE);
+        }
+        __atomic_add_fetch(&record->frame, 1, __ATOMIC_RELEASE);
+    }
+
+    bool armed(XrSession current) const {
+        return record && session == current &&
+               __atomic_load_n(&record->acknowledged, __ATOMIC_ACQUIRE) == generation;
+    }
+
+    void close(XrSession current = XR_NULL_HANDLE) {
+        if (current && session != current) return;
+        if (record) {
+            __atomic_store_n(&record->generation, 0, __ATOMIC_RELEASE);
+            munmap(record, sizeof(*record));
+            ::close(fd);
+        }
+        record = nullptr;
+        session = XR_NULL_HANDLE;
+        generation = 0;
+        retry = {};
+    }
+};
+GameSession g_game;  // session state protected by sprint::mutex
+
+namespace sprint {
+
+struct Button {
+    XrPath hand, click, parent;
+};
+std::array<Button, 6> buttons{};
+
+void initPaths() {
+    auto path = [](const std::string &name) {
+        XrPath p = XR_NULL_PATH;
+        if (g.nextStringToPath && g.nextStringToPath(g.instance, name.c_str(), &p) == XR_SUCCESS)
+            return p;
+        return XrPath(XR_NULL_PATH);
+    };
+    auto button = [&](const std::string &hand, const std::string &control) {
+        auto base = "/user/hand/" + hand;
+        auto input = base + "/input/" + control;
+        return Button{path(base), path(input + "/click"), path(input)};
+    };
+    buttons = {button("left", "thumbstick"), button("right", "thumbstick"),
+               button("left", "x"), button("left", "y"), button("right", "a"), button("right", "b")};
+}
+
+// Monado reports the bound input paths. Boolean parent bindings resolve to
+// click. Never guess from action names, suggestions for other profiles or touch.
+bool bound(XrSession session, XrAction action, const Button &button) {
+    if (!g.nextSources || !button.hand) return false;
+    XrBoundSourcesForActionEnumerateInfo info{XR_TYPE_BOUND_SOURCES_FOR_ACTION_ENUMERATE_INFO};
+    info.action = action;
+    XrPath local[16]{};
+    XrPath *paths = local;
+    uint32_t count = 0;
+    auto r = g.nextSources(session, &info, std::size(local), &count, paths);
+    std::vector<XrPath> extra;
+    if (r == XR_ERROR_SIZE_INSUFFICIENT) {
+        extra.resize(count);
+        paths = extra.data();
+        r = g.nextSources(session, &info, extra.size(), &count, paths);
+    }
+    if (r != XR_SUCCESS || count > (paths == local ? std::size(local) : extra.size())) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (paths[i] && (paths[i] == button.click || paths[i] == button.parent)) return true;
+    return false;
+}
+
+struct Action {
+    XrActionSet set;
+    bool subactions;
+};
+struct Query {
+    uint64_t sync = 0;
+    bool active = false;
+    bool held = false;
+    XrBool32 changed = XR_FALSE;
+    XrTime time = 0;
+};
+struct Session {
+    uint64_t sync = 0;
+    const Button *selected = nullptr, *previous = nullptr;
+    XrTime frameTime = 0;
+    std::map<std::pair<XrAction, XrPath>, Query> queries;
+};
+std::mutex mutex;
+std::map<XrSession, Session> sessions;
+std::map<XrAction, Action> actions;
+
+void forget(XrAction action) {
+    for (auto &[_, session] : sessions) {
+        auto &q = session.queries;
+        auto it = q.lower_bound({action, XR_NULL_PATH});
+        while (it != q.end() && it->first.first == action) it = q.erase(it);
+    }
+    actions.erase(action);
+}
+
+void sync(XrSession session, XrResult result) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (result != XR_SUCCESS) { // Includes XR_SESSION_NOT_FOCUSED.
+        sessions.erase(session);
+        return;
+    }
+    auto &s = sessions[session];
+    ++s.sync;
+    s.previous = s.selected;
+    float x, y;
+    uint32_t bits = 0;
+    const bool armed = g_game.armed(session);
+    readWalk(x, y, &bits);
+    auto index = KATWALK_SPRINT_INDEX(bits);
+    s.selected = (bits & KATWALK_SPRINT_HELD) && index < buttons.size() && armed
+                 ? &buttons[index] : nullptr;
+}
+
+XrTime now(const Session &s) {
+    timespec t{};
+    XrTime time;
+    if (g.nextConvertTime && clock_gettime(CLOCK_MONOTONIC, &t) == 0 &&
+        g.nextConvertTime(g.instance, &t, &time) == XR_SUCCESS) return time;
+    return s.frameTime;
+}
+
+bool matches(XrSession session, const XrActionStateGetInfo &gi, const Button &button) {
+    if (gi.subactionPath && gi.subactionPath != button.hand) return false;
+    if (!bound(session, gi.action, button)) return false;
+    // Aggregate queries can be active solely because the opposite hand is active.
+    auto it = actions.find(gi.action);
+    if (!gi.subactionPath && it != actions.end() && it->second.subactions) {
+        XrActionStateGetInfo hand{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, gi.action, button.hand};
+        XrActionStateBoolean physical{XR_TYPE_ACTION_STATE_BOOLEAN};
+        return g.nextGetBool(session, &hand, &physical) == XR_SUCCESS && physical.isActive;
+    }
+    return true;
+}
+
+void merge(XrSession session, const XrActionStateGetInfo &gi, XrActionStateBoolean &state) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = sessions.find(session);
+    if (it == sessions.end() || !it->second.sync) return;
+    auto &s = it->second;
+    auto key = std::make_pair(gi.action, gi.subactionPath);
+    if (!state.isActive) {
+        s.queries[key] = Query{s.sync};
+        return;
+    }
+    auto prev = s.queries.find(key);
+    if (prev == s.queries.end() && !s.selected && !s.previous) return;
+    auto &q = prev == s.queries.end() ? s.queries[key] : prev->second;
+    if (q.sync != s.sync) {
+        const bool held = s.selected && matches(session, gi, *s.selected);
+        // An app can skip reads between syncs. Resolve the previous button
+        // independently, even when the new profile selects Off or another hand.
+        const bool consecutive = q.sync && q.sync + 1 == s.sync;
+        const bool wasHeld = consecutive ? q.held :
+                             s.previous == s.selected ? held :
+                             s.previous && matches(session, gi, *s.previous);
+        const bool wasActive = consecutive ? q.active : s.sync > 1;
+        if (held || wasHeld) {
+            const bool wasDown = wasHeld || (bool(state.currentState) != bool(state.changedSinceLastSync));
+            const bool down = held || state.currentState;
+            q.changed = wasActive && wasDown != down;
+            if (q.changed || !q.time || !consecutive) {
+                const bool physical = state.changedSinceLastSync || (!q.changed && state.currentState);
+                q.time = physical ? state.lastChangeTime : now(s);
+            }
+        } else {
+            // Once the real input changes again, its timestamp takes over.
+            q.changed = state.changedSinceLastSync;
+            if (q.changed || !consecutive) q.time = 0;
+        }
+        q.sync = s.sync;
+        q.active = true;
+        q.held = held;
+    }
+    if (q.held) state.currentState = XR_TRUE;
+    state.changedSinceLastSync = q.changed;
+    if (q.time) state.lastChangeTime = q.time;
+}
+
+} // namespace sprint
 
 // Ask the daemon (native; shares /tmp with the sandbox) to recenter walk-forward. Fired
 // when the runtime recenters (e.g. the Quest Meta-button hold emits a reference-space
@@ -181,7 +395,8 @@ std::set<XrAction>    g_rightThumb;   // ... and the RIGHT (so we never inject i
 std::atomic<uint32_t> g_recenterSeq{0};   // bumped on runtime recenter; published via katwalk/poses
 
 void requestRecenter() {
-    int fd = ::open("/tmp/katwalk/recenter", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (g_calibrating) return;
+    int fd = transport::openFile(g_sharedDir, "recenter", O_WRONLY | O_CREAT, 1);
     if (fd >= 0) { ssize_t n = ::write(fd, "1", 1); (void)n; ::close(fd); }
     g_recenterSeq.fetch_add(1, std::memory_order_relaxed);
     layer_log("recenter requested (OpenXR reference space changed)");
@@ -205,10 +420,13 @@ struct VkFns {
     PFN_vkGetPhysicalDeviceMemoryProperties GetPhysMemProps        = nullptr;
     PFN_vkGetDeviceQueue                    GetDeviceQueue         = nullptr;
     PFN_vkCreateCommandPool                 CreateCommandPool      = nullptr;
+    PFN_vkDestroyCommandPool                DestroyCommandPool     = nullptr;
     PFN_vkAllocateCommandBuffers            AllocateCommandBuffers = nullptr;
     PFN_vkCreateBuffer                      CreateBuffer           = nullptr;
+    PFN_vkDestroyBuffer                     DestroyBuffer          = nullptr;
     PFN_vkGetBufferMemoryRequirements       GetBufferMemReq        = nullptr;
     PFN_vkAllocateMemory                    AllocateMemory         = nullptr;
+    PFN_vkFreeMemory                        FreeMemory             = nullptr;
     PFN_vkBindBufferMemory                  BindBufferMemory       = nullptr;
     PFN_vkMapMemory                         MapMemory              = nullptr;
     PFN_vkUnmapMemory                       UnmapMemory            = nullptr;
@@ -223,11 +441,31 @@ struct VkFns {
     PFN_vkQueueWaitIdle                     QueueWaitIdle          = nullptr;
 };
 
+// Select once before allocating a swapchain. A shared file can never
+// change the dimensions or the amount of memory we copy into.
+struct Surface {
+    uint32_t width, height;
+
+    size_t bytes() const { return size_t(width) * height * 4; }
+    float heightMetres(float metres) const { return metres * height / width; }
+    VkBufferImageCopy copyRegion() const {
+        VkBufferImageCopy region{};
+        region.bufferRowLength = width;
+        region.bufferImageHeight = height;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {width, height, 1};
+        return region;
+    }
+};
+
+constexpr Surface wristSurface{KATWALK_HUD_W, KATWALK_HUD_H};
+constexpr Surface roomSurface{KATWALK_ROOM_W, KATWALK_ROOM_H};
+
 struct State {
+    Surface          surface    = wristSurface;
     bool             parsed     = false;  // graphics binding inspected (once per session)
     bool             vkOk       = false;  // a usable Vulkan binding was captured
     bool             inited     = false;  // swapchain + Vulkan objects built (lazy, in endFrame)
-    bool             failed     = false;  // init failed once; stop retrying every frame
     XrSession        session    = XR_NULL_HANDLE;
     void*            vkLib      = nullptr;
     VkInstance       vkInstance = VK_NULL_HANDLE;
@@ -243,7 +481,6 @@ struct State {
     uint8_t         *stagingMap = nullptr;         // persistently mapped for live-frame uploads
     VkBuffer         readback   = VK_NULL_HANDLE;  // debug: GPU->CPU copy of the composited image
     VkDeviceMemory   readbackMem= VK_NULL_HANDLE;
-    bool             dumped     = false;           // one-shot readback dump done
     bool             uploaded   = false;           // static pattern written to the swapchain once
     XrSpace          viewSpace  = XR_NULL_HANDLE;  // head space, used for the facing-gate math
     XrSpace          localSpace = XR_NULL_HANDLE;  // world space; the quad is SUBMITTED here -
@@ -281,8 +518,7 @@ struct HandState {
 HandState g_hand;
 std::atomic<uint32_t> g_syncCalls{0};   // xrSyncActions passing through us (staleness diagnosis)
 
-// ---- live-tunable placement: /tmp/katwalk/hud.conf, re-read when its mtime changes, so the
-// wrist anchor can be tuned from the host while the game runs (same host-shared dir as the log).
+// The game owns hand-relative placement. The host owns the live lock and hide limit.
 struct HudCfg {
     int   hand      = 0;                    // 0=left 1=right
     float off[3]    = {0.0f, 0.02f, 0.10f}; // panel origin in grip space (m)
@@ -293,15 +529,14 @@ struct HudCfg {
     float maxDist   = 0.65f;                // hand farther than this from the face -> hidden
     int   hold      = 6;                    // frames a gate flip must persist (kills flicker)
     int   always    = 0;                    // 1 = ignore the gate (placement tuning aid)
-    int   locked    = 0;                    // 1 = refuse drag-to-move (SETUP lock button)
+    int   locked    = 1;                    // refuse drag until explicitly unlocked
 };
 HudCfg g_cfg;
 time_t g_cfgMtime = 0;
 uint32_t g_cfgPoll = 0;
 
-// Persistent settings live in ~/.config/katwalk/hud.conf (NOT /tmp - they must survive
-// reboots). The game sandbox (pressure-vessel) shares the home directory, so both the layer
-// (in-game) and overlay_xr (host) read/write the same file. XDG-aware, passwd fallback.
+// Flatpak and Proton can resolve XDG_CONFIG_HOME differently from the host.
+// Keep existing per-environment wrist placements and read host controls via IPC.
 const char *confPath() {
     static std::string p = [] {
         std::string base;
@@ -337,7 +572,6 @@ void loadCfg() {
             else if (!std::strcmp(key, "max_dist"))  c.maxDist = a;
             else if (!std::strcmp(key, "hold"))      c.hold = (int)a;
             else if (!std::strcmp(key, "always"))    c.always = (int)a;
-            else if (!std::strcmp(key, "locked"))    c.locked = (int)a;
         }
     }
     std::fclose(f);
@@ -347,6 +581,29 @@ void loadCfg() {
         c.hand, c.off[0], c.off[1], c.off[2], c.rotdeg[0], c.rotdeg[1], c.rotdeg[2],
         c.width, c.faceShow, c.faceHide, c.always);
     layer_log(m);
+}
+
+struct HudSettings {
+    uint32_t seq, locked;
+    float distance;
+    uint32_t end;
+};
+static_assert(sizeof(HudSettings) == 16);
+int g_settingsFd = -1;
+
+void readSettings(bool reopen) {
+    if (reopen) {
+        if (g_settingsFd >= 0) ::close(g_settingsFd);
+        g_settingsFd = transport::openFile(g_sharedDir, "hud-settings-v1", O_RDONLY, sizeof(HudSettings));
+    }
+    if (g_settingsFd < 0) return;
+    HudSettings value{};
+    if (pread(g_settingsFd, &value, sizeof(value), 0) != sizeof(value) ||
+        !value.seq || value.seq != value.end || value.locked > 1 ||
+        !(value.distance >= 0.20f && value.distance <= 1.50f)) return;
+    g_cfg.locked = value.locked;
+    g_cfg.maxDist = value.distance;
+    if (g_cfg.locked) g_hand.dragging = false;
 }
 
 // ---- minimal quaternion/pose math ----
@@ -372,6 +629,12 @@ XrQuaternionf qeulerXYZ(float xd, float yd, float zd) {
 
 XrQuaternionf qconj(const XrQuaternionf &q) { return {-q.x, -q.y, -q.z, q.w}; }
 
+// On newer glibc the float overloads import GLIBC_2.43, which prevents
+// Proton from loading the entire layer. Keep the existing float pose format.
+float poseAtan2(float y, float x) {
+    return static_cast<float>(std::atan2(double(y), double(x)));
+}
+
 // Decompose a rotation into the XYZ euler order qeulerXYZ() composes (degrees).
 void eulerXYZFromQuat(const XrQuaternionf &q, float &xd, float &yd, float &zd) {
     float x=q.x, y=q.y, z=q.z, w=q.w;
@@ -380,9 +643,9 @@ void eulerXYZFromQuat(const XrQuaternionf &q, float &xd, float &yd, float &zd) {
     if (R02 >  1.f) R02 =  1.f;
     if (R02 < -1.f) R02 = -1.f;
     const float RAD = 180.f / 3.14159265f;
-    yd = std::asin(R02) * RAD;
-    xd = std::atan2(-R12, R22) * RAD;
-    zd = std::atan2(-R01, R00) * RAD;
+    yd = static_cast<float>(std::asin(double(R02))) * RAD;
+    xd = poseAtan2(-R12, R22) * RAD;
+    zd = poseAtan2(-R01, R00) * RAD;
 }
 
 // Persist a dragged placement: rewrite ONLY the offset=/rot= lines of hud.conf (comments and
@@ -422,7 +685,7 @@ static inline int iabs(int v) { return v < 0 ? -v : v; }
 // A fixed test pattern: cyan border, four distinct corner squares (to expose any flip/mirror),
 // and an orange centre cross. RGBA8, top-left origin (OpenXR Vulkan is not V-flipped like GL).
 void makeTestPattern(uint8_t *px, bool bgra) {
-    const int W = KATWALK_HUD_W, H = KATWALK_HUD_H;
+    const int W = g_h.surface.width, H = g_h.surface.height;
     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
         uint8_t r = 12, g = 16, b = 25;  // panel bg
         if (x < 4 || y < 4 || x >= W - 4 || y >= H - 4) { r = 34; g = 211; b = 238; }  // border
@@ -446,6 +709,10 @@ int findMemType(uint32_t typeBits, VkMemoryPropertyFlags want) {
     return -1;
 }
 
+XrPosef offsetPose(const XrPosef &parent, const XrPosef &offset);
+#include "practice.h"
+practice::Scene g_scene;
+
 // Create our action set + grip-pose action once (idempotent; needs only the instance).
 void ensureActions() {
     if (g_hand.created || !g.nextCreateActionSet || !g.nextCreateAction || !g.nextStringToPath) return;
@@ -453,7 +720,7 @@ void ensureActions() {
     g.nextStringToPath(g.instance, "/user/hand/right", &g_hand.hands[1]);
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     std::strcpy(asci.actionSetName, "katwalk_hud");
-    std::strcpy(asci.localizedActionSetName, "katwalk-linux HUD");
+    std::strcpy(asci.localizedActionSetName, "KAT Walk HUD");
     asci.priority = 0;
     if (XR_FAILED(g.nextCreateActionSet(g.instance, &asci, &g_hand.actionSet))) {
         layer_log("HUD: xrCreateActionSet failed"); return;
@@ -588,10 +855,21 @@ XrResult syncWithOurs(XrSession session, const XrActionsSyncInfo *si) {
 
 // Inspect xrCreateSession's next chain for a Vulkan graphics binding; dlopen libvulkan and load
 // the instance-level entry points. Device-level ones are loaded later in init().
+void releaseSession();
+
 void onSessionCreated(XrSession session, const XrSessionCreateInfo *ci) {
     std::lock_guard<std::mutex> lk(g_hmtx);
+    if (g_h.session) releaseSession();
     g_h.session = session;
     g_h.parsed  = true;
+    if (g_calibrating && ci && g.nextGIPA) {
+        PFN_xrGetSystemProperties properties = nullptr;
+        XrSystemProperties info{XR_TYPE_SYSTEM_PROPERTIES};
+        if (XR_SUCCEEDED(g.nextGIPA(g.instance, "xrGetSystemProperties",
+                                    reinterpret_cast<PFN_xrVoidFunction *>(&properties))) &&
+            properties && XR_SUCCEEDED(properties(g.instance, ci->systemId, &info)))
+            g_scene.limit = info.graphicsProperties.maxLayerCount;
+    }
     const XrBaseInStructure *b = ci ? (const XrBaseInStructure *)ci->next : nullptr;
     const XrGraphicsBindingVulkanKHR *vb = nullptr;
     for (; b; b = b->next)
@@ -604,7 +882,11 @@ void onSessionCreated(XrSession session, const XrSessionCreateInfo *ci) {
     if (!g_h.vkLib) { layer_log("HUD: dlopen libvulkan failed - HUD disabled"); return; }
     g_h.vk.GetInstanceProcAddr =
         (PFN_vkGetInstanceProcAddr)dlsym(g_h.vkLib, "vkGetInstanceProcAddr");
-    if (!g_h.vk.GetInstanceProcAddr) { layer_log("HUD: no vkGetInstanceProcAddr - HUD disabled"); return; }
+    if (!g_h.vk.GetInstanceProcAddr) {
+        layer_log("HUD: no vkGetInstanceProcAddr - HUD disabled");
+        releaseSession();
+        return;
+    }
 
     g_h.vkInstance  = vb->instance;
     g_h.vkPhys      = vb->physicalDevice;
@@ -616,7 +898,9 @@ void onSessionCreated(XrSession session, const XrSessionCreateInfo *ci) {
     g_h.vk.GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)gi("vkGetDeviceProcAddr");
     g_h.vk.GetPhysMemProps   = (PFN_vkGetPhysicalDeviceMemoryProperties)gi("vkGetPhysicalDeviceMemoryProperties");
     if (!g_h.vk.GetDeviceProcAddr || !g_h.vk.GetPhysMemProps) {
-        layer_log("HUD: instance proc load failed - HUD disabled"); return;
+        layer_log("HUD: instance proc load failed - HUD disabled");
+        releaseSession();
+        return;
     }
     g_h.vkOk = true;
     layer_log("HUD: Vulkan binding captured");
@@ -626,10 +910,13 @@ bool loadDeviceFns() {
     auto gd = [&](const char *n) { return g_h.vk.GetDeviceProcAddr(g_h.vkDevice, n); };
     g_h.vk.GetDeviceQueue         = (PFN_vkGetDeviceQueue)gd("vkGetDeviceQueue");
     g_h.vk.CreateCommandPool      = (PFN_vkCreateCommandPool)gd("vkCreateCommandPool");
+    g_h.vk.DestroyCommandPool     = (PFN_vkDestroyCommandPool)gd("vkDestroyCommandPool");
     g_h.vk.AllocateCommandBuffers = (PFN_vkAllocateCommandBuffers)gd("vkAllocateCommandBuffers");
     g_h.vk.CreateBuffer           = (PFN_vkCreateBuffer)gd("vkCreateBuffer");
+    g_h.vk.DestroyBuffer          = (PFN_vkDestroyBuffer)gd("vkDestroyBuffer");
     g_h.vk.GetBufferMemReq        = (PFN_vkGetBufferMemoryRequirements)gd("vkGetBufferMemoryRequirements");
     g_h.vk.AllocateMemory         = (PFN_vkAllocateMemory)gd("vkAllocateMemory");
+    g_h.vk.FreeMemory             = (PFN_vkFreeMemory)gd("vkFreeMemory");
     g_h.vk.BindBufferMemory       = (PFN_vkBindBufferMemory)gd("vkBindBufferMemory");
     g_h.vk.MapMemory              = (PFN_vkMapMemory)gd("vkMapMemory");
     g_h.vk.UnmapMemory            = (PFN_vkUnmapMemory)gd("vkUnmapMemory");
@@ -643,11 +930,12 @@ bool loadDeviceFns() {
     g_h.vk.QueueSubmit            = (PFN_vkQueueSubmit)gd("vkQueueSubmit");
     g_h.vk.QueueWaitIdle          = (PFN_vkQueueWaitIdle)gd("vkQueueWaitIdle");
     return g_h.vk.GetDeviceQueue && g_h.vk.CreateCommandPool && g_h.vk.AllocateCommandBuffers &&
+           g_h.vk.DestroyCommandPool && g_h.vk.DestroyBuffer && g_h.vk.FreeMemory &&
            g_h.vk.CreateBuffer && g_h.vk.GetBufferMemReq && g_h.vk.AllocateMemory &&
            g_h.vk.BindBufferMemory && g_h.vk.MapMemory && g_h.vk.UnmapMemory &&
            g_h.vk.FlushMappedRanges && g_h.vk.BeginCommandBuffer && g_h.vk.EndCommandBuffer &&
            g_h.vk.ResetCommandBuffer && g_h.vk.CmdPipelineBarrier && g_h.vk.CmdCopyBufferToImage &&
-           g_h.vk.CmdCopyImageToBuffer && g_h.vk.QueueSubmit && g_h.vk.QueueWaitIdle;
+           g_h.vk.QueueSubmit && g_h.vk.QueueWaitIdle;
 }
 
 int64_t chooseFormat(XrSession s) {
@@ -665,11 +953,42 @@ int64_t chooseFormat(XrSession s) {
     return fmts[0];  // fall back to whatever the runtime offers first
 }
 
-void openLaserShm();   // defined with the shm bridge below
+void openLaserShm(const std::string &dir = g_sharedDir);
 void openPosesShm();
 void publishPoses(XrTime displayTime);
+bool uploadTo(VkImage img);
+
+// One immutable atlas, shared by every practice layer. Reuse the panel
+// staging allocation before it receives its first UI frame.
+bool initScene(XrSession session, XrSwapchainCreateInfo info) {
+    if (g_scene.limit < 2) return false;
+    info.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
+    if (XR_FAILED(g.nextCreateSwapchain(session, &info, &g_scene.atlas))) return false;
+    uint32_t count = 0;
+    XrSwapchainImageVulkanKHR image{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR};
+    if (XR_FAILED(g.nextEnumSwImages(g_scene.atlas, 1, &count,
+                  reinterpret_cast<XrSwapchainImageBaseHeader *>(&image))) || count != 1)
+        return false;
+    practice::paint(g_h.stagingMap, g_h.bgra);
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = g_h.stagingMem;
+    range.size = VK_WHOLE_SIZE;
+    if (g_h.vk.FlushMappedRanges(g_h.vkDevice, 1, &range) != VK_SUCCESS) return false;
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(g.nextAcquireImage(g_scene.atlas, &acquire, &index)) || index ||
+        XR_FAILED(g.nextWaitImage(g_scene.atlas, &wait))) return false;
+    bool uploaded = uploadTo(image.image);
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    return XR_SUCCEEDED(g.nextReleaseImage(g_scene.atlas, &release)) && uploaded;
+}
 
 bool init(XrSession s) {
+    if (!g.nextCreateRefSpace || !g.nextDestroySpace || !g.nextCreateSwapchain ||
+        !g.nextDestroySwapchain || !g.nextEnumSwImages || !g.nextAcquireImage ||
+        !g.nextWaitImage || !g.nextReleaseImage) return false;
     if (!loadDeviceFns()) { layer_log("HUD: device proc load failed"); return false; }
     g_h.vk.GetDeviceQueue(g_h.vkDevice, g_h.queueFamily, g_h.queueIndex, &g_h.queue);
 
@@ -682,15 +1001,19 @@ bool init(XrSession s) {
 
     int64_t fmt = chooseFormat(s);
     if (!fmt) { layer_log("HUD: no swapchain format"); return false; }
+    g_h.surface = g_calibrating ? roomSurface : wristSurface;
+    const auto &surface = g_h.surface;
     g_h.bgra = (fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_B8G8R8A8_UNORM);
     { char m[160]; std::snprintf(m, sizeof m,
-        "HUD: chosen swapchain format=%lld bgra=%d requested %dx%d",
-        (long long)fmt, (int)g_h.bgra, KATWALK_HUD_W, KATWALK_HUD_H); layer_log(m); }
+        "HUD: chosen swapchain format=%lld bgra=%d requested %ux%u",
+        (long long)fmt, (int)g_h.bgra, surface.width, surface.height); layer_log(m); }
 
     XrSwapchainCreateInfo sci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     sci.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    bool debugReadback = std::getenv("KATWALK_HUD_DUMP") && g_h.vk.CmdCopyImageToBuffer;
+    if (debugReadback) sci.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
     sci.format = fmt; sci.sampleCount = 1;
-    sci.width = KATWALK_HUD_W; sci.height = KATWALK_HUD_H;
+    sci.width = surface.width; sci.height = surface.height;
     sci.faceCount = 1; sci.arraySize = 1; sci.mipCount = 1;
     if (XR_FAILED(g.nextCreateSwapchain(s, &sci, &g_h.swapchain))) { layer_log("HUD: create swapchain failed"); return false; }
 
@@ -711,7 +1034,7 @@ bool init(XrSession s) {
     if (g_h.vk.AllocateCommandBuffers(g_h.vkDevice, &cbi, &g_h.cmd) != VK_SUCCESS) return false;
 
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = KATWALK_HUD_BYTES; bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.size = surface.bytes(); bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (g_h.vk.CreateBuffer(g_h.vkDevice, &bci, nullptr, &g_h.staging) != VK_SUCCESS) return false;
     VkMemoryRequirements mr{}; g_h.vk.GetBufferMemReq(g_h.vkDevice, g_h.staging, &mr);
@@ -726,12 +1049,19 @@ bool init(XrSession s) {
 
     // Persistently map the staging buffer: initial test pattern now, live overlay frames later.
     void *map = nullptr;
-    if (g_h.vk.MapMemory(g_h.vkDevice, g_h.stagingMem, 0, KATWALK_HUD_BYTES, 0, &map) != VK_SUCCESS) return false;
+    if (g_h.vk.MapMemory(g_h.vkDevice, g_h.stagingMem, 0, surface.bytes(), 0, &map) != VK_SUCCESS) return false;
     g_h.stagingMap = (uint8_t *)map;
-    makeTestPattern(g_h.stagingMap, g_h.bgra);
-    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-    range.memory = g_h.stagingMem; range.offset = 0; range.size = VK_WHOLE_SIZE;
-    g_h.vk.FlushMappedRanges(g_h.vkDevice, 1, &range);
+    if (g_calibrating) {
+        if (!initScene(s, sci)) {
+            layer_log("Could not create calibration scene.");
+            return false;
+        }
+    } else {
+        makeTestPattern(g_h.stagingMap, g_h.bgra);
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = g_h.stagingMem; range.offset = 0; range.size = VK_WHOLE_SIZE;
+        g_h.vk.FlushMappedRanges(g_h.vkDevice, 1, &range);
+    }
 
     openLaserShm();   // interaction channel out (we own it)
     openPosesShm();   // HMD yaw out for the daemon (P5)
@@ -739,9 +1069,9 @@ bool init(XrSession s) {
     // Debug readback buffer (host-visible, TRANSFER_DST): one-shot GPU->CPU copy of the
     // composited image so the actual on-GPU result can be dumped to disk and inspected.
     VkBufferCreateInfo rci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    rci.size = KATWALK_HUD_BYTES; rci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    rci.size = surface.bytes(); rci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     rci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (g_h.vk.CreateBuffer(g_h.vkDevice, &rci, nullptr, &g_h.readback) == VK_SUCCESS) {
+    if (debugReadback && g_h.vk.CreateBuffer(g_h.vkDevice, &rci, nullptr, &g_h.readback) == VK_SUCCESS) {
         VkMemoryRequirements rmr{}; g_h.vk.GetBufferMemReq(g_h.vkDevice, g_h.readback, &rmr);
         int rmt = findMemType(rmr.memoryTypeBits,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -750,7 +1080,10 @@ bool init(XrSession s) {
         rmai.allocationSize = rmr.size; rmai.memoryTypeIndex = (uint32_t)(rmt < 0 ? 0 : rmt);
         if (rmt < 0 || g_h.vk.AllocateMemory(g_h.vkDevice, &rmai, nullptr, &g_h.readbackMem) != VK_SUCCESS ||
             g_h.vk.BindBufferMemory(g_h.vkDevice, g_h.readback, g_h.readbackMem, 0) != VK_SUCCESS) {
-            g_h.readback = VK_NULL_HANDLE;  // readback disabled; the HUD still works
+            g_h.vk.DestroyBuffer(g_h.vkDevice, g_h.readback, nullptr);
+            if (g_h.readbackMem) g_h.vk.FreeMemory(g_h.vkDevice, g_h.readbackMem, nullptr);
+            g_h.readback = VK_NULL_HANDLE;
+            g_h.readbackMem = VK_NULL_HANDLE;
         }
     }
 
@@ -775,11 +1108,7 @@ bool uploadTo(VkImage img) {
     g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 0, nullptr, 0, nullptr, 1, &toDst);
 
-    VkBufferImageCopy region{};
-    region.bufferRowLength   = KATWALK_HUD_W;  // explicit (texels): rule out any stride ambiguity
-    region.bufferImageHeight = KATWALK_HUD_H;
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {KATWALK_HUD_W, KATWALK_HUD_H, 1};
+    const auto region = g_h.surface.copyRegion();
     g_h.vk.CmdCopyBufferToImage(g_h.cmd, g_h.staging, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     VkImageMemoryBarrier toRead{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -799,63 +1128,114 @@ bool uploadTo(VkImage img) {
     return true;
 }
 
-// --- debug: the host-shared katwalk dir (bind-mounted into the game sandbox, see layer_log) ---
-std::string hudDir() {
-    ::mkdir("/tmp/katwalk", 0777);
-    return "/tmp/katwalk";
+// HUD input is read with pread so a missing or shortened file cannot fault
+// inside the game. Compare both frame markers before and after the pixel copy.
+int g_hudFd = -1;
+uint32_t g_hudSeq = 0;
+uint32_t g_shmPoll = 0;
+KatLaser *g_laser = nullptr;
+KatButtons *g_buttons = nullptr;
+int g_buttonFd = -1;
+uint32_t g_laserSeq = 0;
+KatPoses *g_poses = nullptr;
+uint32_t g_posesSeq = 0;
+
+void refreshHud(const std::string &dir = g_sharedDir) {
+    int fd = transport::openFile(dir, "hud", O_RDONLY, sizeof(KatHud) + g_h.surface.bytes());
+    struct stat oldFile{}, newFile{};
+    if (fd >= 0 && g_hudFd >= 0 && !fstat(fd, &newFile) && !fstat(g_hudFd, &oldFile) &&
+        newFile.st_ino == oldFile.st_ino && newFile.st_dev == oldFile.st_dev) {
+        ::close(fd);
+        return;
+    }
+    if (g_hudFd >= 0) ::close(g_hudFd);
+    g_hudFd = fd;
+    g_hudSeq = 0;
+    if (g_calibrating) g_scene.revision = 0;
 }
 
-// ---- shm bridge: live HUD frames in (katwalk/hud), laser events out (katwalk/laser) ----
-volatile KatHud  *g_hudShm  = nullptr;   // written by the Python overlay
-const uint8_t    *g_hudPx   = nullptr;   // its RGBA pixels (immediately after the header)
-volatile KatLaser*g_laser   = nullptr;   // written by us, read by the Python overlay
-uint32_t          g_hudSeq  = 0;         // last framebuffer seq we uploaded
-uint32_t          g_laserSeq= 0;
-uint32_t          g_shmPoll = 0;
-
-void openHudShm() {   // the overlay creates the file; retry cheaply until it appears
-    int fd = ::open("/tmp/katwalk/hud", O_RDONLY);
-    if (fd < 0) return;
-    size_t len = sizeof(KatHud) + KATWALK_HUD_BYTES;
-    void *m = mmap(nullptr, len, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) return;
-    g_hudShm = static_cast<volatile KatHud *>(m);
-    g_hudPx  = reinterpret_cast<const uint8_t *>(m) + sizeof(KatHud);
-    layer_log("HUD: live framebuffer shm attached (katwalk/hud)");
+bool copyHud(uint32_t &seq) {
+    KatHud before{}, after{};
+    const auto &surface = g_h.surface;
+    if (pread(g_hudFd, &before, sizeof(before), 0) != sizeof(before) ||
+        before.seq_start != before.seq_end || before.seq_start == g_hudSeq ||
+        before.w != surface.width || before.h != surface.height) return false;
+    struct stat file{};
+    if (fstat(g_hudFd, &file) || file.st_size != off_t(sizeof(before) + surface.bytes())) return false;
+    const auto *t = before.transform;
+    if (g_calibrating && (!(t[0] >= 1 && t[0] <= 16777215 && std::floor(t[0]) == t[0]) ||
+                          !(std::abs(t[3]) <= 100000 && std::abs(t[11]) <= 100000) ||
+                          !(t[7] == 0 || t[7] == 1))) return false;
+    // The room advances the header on every motion sample. A steady panel
+    // needs neither a four-megabyte copy nor a Vulkan upload.
+    bool changed = !g_calibrating || !g_h.uploaded || g_scene.revision != t[0];
+    if (changed && pread(g_hudFd, g_h.stagingMap, surface.bytes(), sizeof(before))
+                       != ssize_t(surface.bytes())) return false;
+    if (pread(g_hudFd, &after, sizeof(after), 0) != sizeof(after) ||
+        std::memcmp(&before, &after, sizeof(before)) != 0) return false;
+    if (g_calibrating) {
+        g_scene.active = t[7] == 1;
+        g_scene.displacement = {t[3], 0, t[11]};
+        if (!changed) {
+            g_hudSeq = before.seq_start;
+            return false;
+        }
+        g_scene.revision = t[0];
+    }
+    seq = before.seq_start;
+    return true;
 }
 
-void openLaserShm() {  // we own this one: create + size + map rw
-    int fd = ::open("/tmp/katwalk/laser", O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return;
-    if (ftruncate(fd, sizeof(KatLaser)) != 0) { ::close(fd); return; }
-    void *m = mmap(nullptr, sizeof(KatLaser), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) return;
-    g_laser = static_cast<volatile KatLaser *>(m);
-    layer_log("HUD: laser shm ready (katwalk/laser)");
+void openLaserShm(const std::string &dir) {
+    g_laser = transport::mapOutput<KatLaser>("laser", nullptr, dir);
+    g_buttons = transport::mapOutput<KatButtons>("buttons-v1", &g_buttonFd, dir);
+    if (g_buttons) {
+        // Readers ignore an uninitialized generation and slots from a prior game.
+        __atomic_store_n(&g_buttons->generation, 0, __ATOMIC_SEQ_CST);
+        g_buttons->head = 0;
+        g_buttons->capacity = KATWALK_BUTTON_CAPACITY;
+        std::memset(g_buttons->slots, 0, sizeof(g_buttons->slots));
+        uint64_t generation = transport::Clock::now().time_since_epoch().count();
+        __atomic_store_n(&g_buttons->generation, generation ? generation : 1, __ATOMIC_RELEASE);
+    }
+}
+
+void writeLaser(KatLaser &slot, uint32_t seq, uint32_t event, uint32_t button,
+                float px, float py, uint32_t onPanel) {
+    // Invalidate a reused slot while writing it, including at uint32 wrap.
+    __atomic_store_n(&slot.seq, seq - 1, __ATOMIC_SEQ_CST);
+    slot.event = event;
+    slot.button = button;
+    slot.x = px;
+    slot.y = py;
+    slot.on_panel = onPanel;
+    __atomic_store_n(&slot.seq, seq, __ATOMIC_RELEASE);
 }
 
 void laserEvent(uint32_t event, uint32_t button, float px, float py, uint32_t onPanel) {
-    if (!g_laser) return;
-    g_laser->event = event; g_laser->button = button;
-    g_laser->x = px; g_laser->y = py; g_laser->on_panel = onPanel;
-    g_laser->seq = ++g_laserSeq;   // seq LAST: the reader treats a new seq as a complete event
+    if (g_buttons && event != KATWALK_LASER_MOVE) {
+        uint32_t seq = g_buttons->head + 1;
+        auto &slot = g_buttons->slots[(seq - 1) % KATWALK_BUTTON_CAPACITY];
+        writeLaser(slot, seq, event, button, px, py, onPanel);
+        __atomic_store_n(&g_buttons->head, seq, __ATOMIC_RELEASE);
+    }
+    if (g_laser) writeLaser(*g_laser, ++g_laserSeq, event, button, px, py, onPanel);
 }
 
-// ---- katwalk/poses: HMD pose + yaw for the daemon (replaces the OpenVR HmdYaw reader) ----
-volatile KatPoses *g_poses = nullptr;
-uint32_t           g_posesSeq = 0;
+void publishButtons(bool trig, bool sqz, float px, float py, uint32_t onPanel) {
+    const bool triggerChanged = trig != g_hand.lastTrig;
+    const bool gripChanged = sqz != g_hand.lastSqz;
+    // Keep trigger priority on the legacy single-event channel.
+    if (gripChanged) laserEvent(sqz ? KATWALK_LASER_DOWN : KATWALK_LASER_UP,
+                                KATWALK_BTN_GRIP, px, py, onPanel);
+    if (triggerChanged) laserEvent(trig ? KATWALK_LASER_DOWN : KATWALK_LASER_UP,
+                                   KATWALK_BTN_TRIGGER, px, py, onPanel);
+    if (!triggerChanged && !gripChanged && onPanel)
+        laserEvent(KATWALK_LASER_MOVE, KATWALK_BTN_TRIGGER, px, py, onPanel);
+}
 
 void openPosesShm() {
-    int fd = ::open("/tmp/katwalk/poses", O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return;
-    if (ftruncate(fd, sizeof(KatPoses)) != 0) { ::close(fd); return; }
-    void *m = mmap(nullptr, sizeof(KatPoses), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) return;
-    g_poses = static_cast<volatile KatPoses *>(m);
-    layer_log("HUD: poses shm ready (katwalk/poses)");
+    g_poses = transport::mapOutput<KatPoses>("poses", nullptr, g_sharedDir);
 }
 
 void writeRow34(volatile float *dst, const XrPosef &p) {   // 3x4 [R|t], row-major
@@ -868,28 +1248,30 @@ void writeRow34(volatile float *dst, const XrPosef &p) {   // 3x4 [R|t], row-maj
 void publishPoses(XrTime displayTime) {
     if (!g_poses || !g.nextLocateSpace || g_h.viewSpace == XR_NULL_HANDLE) return;
     XrSpaceLocation lv{XR_TYPE_SPACE_LOCATION};
-    if (XR_FAILED(g.nextLocateSpace(g_h.viewSpace, g_h.localSpace, displayTime, &lv))) return;
+    XrResult result = g.nextLocateSpace(g_h.viewSpace, g_h.localSpace, displayTime, &lv);
     constexpr XrSpaceLocationFlags REQ =
         XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    bool ok = (lv.locationFlags & REQ) == REQ;
+    bool ok = XR_SUCCEEDED(result) && (lv.locationFlags & REQ) == REQ;
     g_poses->hmd_valid = ok ? 1u : 0u;
     if (ok) {
         writeRow34(g_poses->hmd, lv.pose);
         // yaw with the same convention the OpenVR reader used: atan2(R02, R22)
         float x = lv.pose.orientation.x, y = lv.pose.orientation.y,
               z = lv.pose.orientation.z, w = lv.pose.orientation.w;
-        g_poses->hmd_yaw_deg = std::atan2(2*(x*z + w*y), 1 - 2*(x*x + y*y)) * 180.f / 3.14159265f;
+        g_poses->hmd_yaw_deg = poseAtan2(2*(x*z + w*y), 1 - 2*(x*x + y*y)) * 180.f / 3.14159265f;
     }
     g_poses->lctrl_valid = 0;   // controller slots reserved; the daemon only needs yaw today
     g_poses->rctrl_valid = 0;
     g_poses->recenter_seq = g_recenterSeq.load(std::memory_order_relaxed);
-    g_poses->seq = ++g_posesSeq;   // seq LAST
+    __atomic_store_n(&g_poses->seq, ++g_posesSeq, __ATOMIC_RELEASE);
 }
 
 // Write an RGBA buffer to a binary PPM (P6, RGB) so it can be inspected off-headset.
-void writePPM(const std::string &path, const uint8_t *rgba, int w, int h, bool bgra) {
-    FILE *f = std::fopen(path.c_str(), "wb");
-    if (!f) return;
+void writePPM(const uint8_t *rgba, int w, int h, bool bgra) {
+    int fd = transport::openFile(g_sharedDir, "hud-gpu.ppm", O_WRONLY | O_CREAT);
+    if (fd < 0) return;
+    FILE *f = ftruncate(fd, 0) == 0 ? fdopen(fd, "wb") : nullptr;
+    if (!f) { ::close(fd); return; }
     std::fprintf(f, "P6\n%d %d\n255\n", w, h);
     for (int i = 0; i < w * h; ++i) {
         const uint8_t *p = rgba + (size_t)i * 4;
@@ -919,10 +1301,7 @@ void readbackDump(VkImage img) {
     g_h.vk.CmdPipelineBarrier(g_h.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0, 0, nullptr, 0, nullptr, 1, &toSrc);
 
-    VkBufferImageCopy region{};
-    region.bufferRowLength = KATWALK_HUD_W; region.bufferImageHeight = KATWALK_HUD_H;
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {KATWALK_HUD_W, KATWALK_HUD_H, 1};
+    const auto region = g_h.surface.copyRegion();
     g_h.vk.CmdCopyImageToBuffer(g_h.cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_h.readback, 1, &region);
 
     VkImageMemoryBarrier back{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -940,98 +1319,127 @@ void readbackDump(VkImage img) {
     g_h.vk.QueueWaitIdle(g_h.queue);
 
     void *map = nullptr;
-    if (g_h.vk.MapMemory(g_h.vkDevice, g_h.readbackMem, 0, KATWALK_HUD_BYTES, 0, &map) == VK_SUCCESS) {
-        writePPM(hudDir() + "/hud-gpu.ppm", (const uint8_t *)map, KATWALK_HUD_W, KATWALK_HUD_H, g_h.bgra);
+    if (g_h.vk.MapMemory(g_h.vkDevice, g_h.readbackMem, 0, g_h.surface.bytes(), 0, &map) == VK_SUCCESS) {
+        writePPM((const uint8_t *)map, g_h.surface.width, g_h.surface.height, g_h.bgra);
         g_h.vk.UnmapMemory(g_h.vkDevice, g_h.readbackMem);
         layer_log("HUD: wrote GPU readback dump hud-gpu.ppm");
     }
 }
 
+constexpr XrSpaceLocationFlags kPoseValid =
+    XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+
+bool locate(XrSpace space, XrSpace base, XrTime time, XrPosef &pose) {
+    if (!space || !g.nextLocateSpace) return false;
+    XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+    if (XR_FAILED(g.nextLocateSpace(space, base, time, &location)) ||
+        (location.locationFlags & kPoseValid) != kPoseValid) return false;
+    pose = location.pose;
+    return true;
+}
+
+XrPosef offsetPose(const XrPosef &parent, const XrPosef &offset) {
+    XrVector3f d = qrot(parent.orientation, offset.position);
+    return {qmul(parent.orientation, offset.orientation),
+            {parent.position.x + d.x, parent.position.y + d.y, parent.position.z + d.z}};
+}
+
+float length(const XrVector3f &v) {
+    return std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
+}
+
+// The forearm offset changes facing, never the selected hand distance.
+// Keep hysteresis inside the limit, including at the minimum of 20 cm.
+bool wristVisible(const XrPosef &hand, const XrPosef &panel) {
+    const float distance = length(hand.position);
+    const float radius = length(panel.position);
+    const XrVector3f n = qrot(panel.orientation, {0, 0, 1});
+    float facing = 0.f;
+    if (radius > 1e-4f)
+        facing = -(n.x*panel.position.x + n.y*panel.position.y + n.z*panel.position.z) / radius;
+    const bool target = g_hand.visible
+        ? facing >= g_cfg.faceHide && distance <= g_cfg.maxDist
+        : facing > g_cfg.faceShow && distance <= g_cfg.maxDist - 0.01f;
+    if (target != g_hand.visible) {
+        if (++g_hand.holdCnt >= g_cfg.hold) {
+            g_hand.visible = target;
+            g_hand.holdCnt = 0;
+        }
+    } else g_hand.holdCnt = 0;
+    return g_hand.visible || g_cfg.always;
+}
+
+bool wristPose(XrTime time, XrPosef &anchor, XrPosef &panel) {
+    const XrSpace grip = g_hand.gripSpace[g_cfg.hand ? 1 : 0];
+    const XrPosef offset{qeulerXYZ(g_cfg.rotdeg[0], g_cfg.rotdeg[1], g_cfg.rotdeg[2]),
+                         {g_cfg.off[0], g_cfg.off[1], g_cfg.off[2]}};
+    XrPosef hand{};
+    if (!g_hand.attached || !locate(grip, g_h.viewSpace, time, hand)) return false;
+    const XrPosef panelView = offsetPose(hand, offset);
+    const bool visible = g_hand.dragging || wristVisible(hand, panelView);
+    static uint32_t dbgN = 0;
+    if ((dbgN++ % 90) == 0) {
+        char m[220]; std::snprintf(m, sizeof m,
+            "HUD: gate tracked=1 visible=%d always=%d pos=%.2f,%.2f,%.2f hand=%.2f limit=%.2f locked=%d syncs/s=%u",
+            (int)visible, g_cfg.always, panelView.position.x, panelView.position.y, panelView.position.z,
+            length(hand.position), g_cfg.maxDist, g_cfg.locked, g_syncCalls.exchange(0, std::memory_order_relaxed));
+        layer_log(m);
+    }
+    if (!visible) return false;
+    if (!locate(grip, g_h.localSpace, time, anchor)) return false;
+    if (g_hand.dragging) {
+        XrPosef aim{};
+        if (!locate(g_hand.aimSpace[g_cfg.hand ? 0 : 1], g_h.localSpace, time, aim)) return false;
+        panel = offsetPose(aim, g_hand.dragOff);
+    } else {
+        panel = offsetPose(anchor, offset);
+    }
+    return true;
+}
+
+XrQuaternionf g_roomYaw{0, 0, 0, 1};
+std::atomic<bool> g_roomSubmitted{false};
+bool roomSubmitted() { return g_roomSubmitted.load(); }
+
+bool roomPose(XrTime time, XrPosef &panel) {
+    XrPosef head{};
+    if (!locate(g_h.viewSpace, g_h.localSpace, time, head)) return false;
+    // Follow eye height and heading without tilting the controls. Near vertical
+    // gaze the horizontal projection is unstable, so retain the last heading.
+    const XrVector3f forward = qrot(head.orientation, {0, 0, -1});
+    if (forward.x*forward.x + forward.z*forward.z > 0.01f) {
+        const float halfYaw = 0.5f * poseAtan2(-forward.x, -forward.z);
+        g_roomYaw = {0, std::sin(halfYaw), 0, std::cos(halfYaw)};
+    }
+    g_scene.place(g_h.localSpace, g_roomYaw, head.position);
+    g_cfg.width = practice::panelWidth;
+    // Keep trial controls below the walking path and tilt the panel toward
+    // the wearer. The laser uses this same plane, including its pitch.
+    auto angle = qeulerXYZ(g_scene.active ? -24.f : 0.f, 0, 0);
+    panel = offsetPose({g_roomYaw, head.position},
+                       {angle, qrot(angle, {0, 0, -practice::panelDistance})});
+    return true;
+}
+
 // Called from xrEndFrame: returns a quad layer to append this frame, or null to change nothing.
 const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime) {
     std::lock_guard<std::mutex> lk(g_hmtx);
-    if (!g_h.vkOk || g_h.failed || s != g_h.session) return nullptr;
-    if (!g_h.inited && !init(s)) { g_h.failed = true; return nullptr; }
-
-    if ((g_cfgPoll++ % 90) == 0) loadCfg();   // live placement tuning (~1 Hz check)
-
-    publishPoses(displayTime);   // HMD pose/yaw for the daemon - even while the panel is hidden
-
-    // --- hand anchor + facing gate ---
-    XrSpace grip = g_hand.gripSpace[g_cfg.hand ? 1 : 0];
-    if (!g_hand.attached || grip == XR_NULL_HANDLE || !g.nextLocateSpace) return nullptr;
-    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-    if (XR_FAILED(g.nextLocateSpace(grip, g_h.viewSpace, displayTime, &loc))) return nullptr;
-    constexpr XrSpaceLocationFlags REQ =
-        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-    bool tracked = (loc.locationFlags & REQ) == REQ;
-
-    bool target = g_hand.visible;
-    XrPosef panel{};
-    if (tracked) {
-        // panel pose = grip pose composed with the configured forearm offset (in VIEW space)
-        XrQuaternionf qoff = qeulerXYZ(g_cfg.rotdeg[0], g_cfg.rotdeg[1], g_cfg.rotdeg[2]);
-        panel.orientation = qmul(loc.pose.orientation, qoff);
-        XrVector3f o = qrot(loc.pose.orientation, {g_cfg.off[0], g_cfg.off[1], g_cfg.off[2]});
-        panel.position = {loc.pose.position.x + o.x, loc.pose.position.y + o.y, loc.pose.position.z + o.z};
-
-        // facing gate: show when the panel's front (+Z) points at the face (VIEW-space origin)
-        float dist = std::sqrt(panel.position.x*panel.position.x +
-                               panel.position.y*panel.position.y +
-                               panel.position.z*panel.position.z);
-        XrVector3f n = qrot(panel.orientation, {0, 0, 1});
-        float facing = 0.f;
-        if (dist > 1e-4f)
-            facing = -(n.x*panel.position.x + n.y*panel.position.y + n.z*panel.position.z) / dist;
-        if      (facing > g_cfg.faceShow && dist < g_cfg.maxDist) target = true;
-        else if (facing < g_cfg.faceHide || dist > g_cfg.maxDist + 0.10f) target = false;
-        // between the thresholds: keep the current decision (hysteresis)
-    }
-    // a lost pose keeps the last decision; gate flips only after `hold` consistent frames
-    if (target != g_hand.visible) {
-        if (++g_hand.holdCnt >= g_cfg.hold) { g_hand.visible = target; g_hand.holdCnt = 0; }
-    } else g_hand.holdCnt = 0;
-    if (g_hand.dragging) { g_hand.visible = true; g_hand.holdCnt = 0; }  // never hide mid-drag
-
-    // 1/s diagnostic: which branch is deciding, and with what numbers
-    static uint32_t dbgN = 0;
-    if ((dbgN++ % 90) == 0) {
-        char m[192]; std::snprintf(m, sizeof m,
-            "HUD: gate flags=0x%llx tracked=%d visible=%d always=%d pos=%.2f,%.2f,%.2f syncs/s=%u",
-            (unsigned long long)loc.locationFlags, (int)tracked, (int)g_hand.visible, g_cfg.always,
-            panel.position.x, panel.position.y, panel.position.z,
-            g_syncCalls.exchange(0, std::memory_order_relaxed));
-        layer_log(m);
-    }
-
-    if (!(g_hand.visible || g_cfg.always || g_hand.dragging) || (!tracked && !g_hand.dragging))
+    if (!g_h.vkOk || s != g_h.session) return nullptr;
+    if (!g_h.inited && !init(s)) {
+        releaseSession();
         return nullptr;
-
-    // The gate above was computed head-relative (VIEW space). For SUBMISSION, express the same
-    // panel pose in world space (LOCAL): reprojection then treats it like any world object.
-    XrSpaceLocation locW{XR_TYPE_SPACE_LOCATION};
-    bool anchorOk = XR_SUCCEEDED(g.nextLocateSpace(grip, g_h.localSpace, displayTime, &locW)) &&
-                    (locW.locationFlags & REQ) == REQ;
-    if (!anchorOk && !g_hand.dragging) return nullptr;
-    XrQuaternionf qoffW = qeulerXYZ(g_cfg.rotdeg[0], g_cfg.rotdeg[1], g_cfg.rotdeg[2]);
-    XrPosef panelW{};
-    if (anchorOk) {
-        panelW.orientation = qmul(locW.pose.orientation, qoffW);
-        XrVector3f oW = qrot(locW.pose.orientation, {g_cfg.off[0], g_cfg.off[1], g_cfg.off[2]});
-        panelW.position = {locW.pose.position.x + oW.x, locW.pose.position.y + oW.y,
-                           locW.pose.position.z + oW.z};
     }
-    if (g_hand.dragging) {  // panel rides the pointing hand while grip is held
-        XrSpace aimD = g_hand.aimSpace[g_cfg.hand ? 0 : 1];
-        XrSpaceLocation lad{XR_TYPE_SPACE_LOCATION};
-        if (aimD != XR_NULL_HANDLE &&
-            XR_SUCCEEDED(g.nextLocateSpace(aimD, g_h.localSpace, displayTime, &lad)) &&
-            (lad.locationFlags & REQ) == REQ) {
-            panelW.orientation = qmul(lad.pose.orientation, g_hand.dragOff.orientation);
-            XrVector3f dp = qrot(lad.pose.orientation, g_hand.dragOff.position);
-            panelW.position = {lad.pose.position.x + dp.x, lad.pose.position.y + dp.y,
-                               lad.pose.position.z + dp.z};
-        } else if (!anchorOk) return nullptr;  // neither hand located this frame
+
+    publishPoses(displayTime);  // keep yaw fresh while the wrist is hidden
+    XrPosef anchor{}, panelW{};
+    if (!g_calibrating) {
+        const bool reload = (g_cfgPoll++ % 90) == 0;
+        if (reload) loadCfg();
+        readSettings(reload);
+        if (!wristPose(displayTime, anchor, panelW)) {
+            g_hand.dragging = false;
+            return nullptr;
+        }
     }
 
     // Upload only when the content changes: once for the built-in test pattern, then whenever
@@ -1039,55 +1447,63 @@ const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime
     // seq_start==seq_end snapshot). The overlay renders at most ~15 Hz and only on visual
     // change, so the acquire+copy+wait here is rare and bounded - never per-frame (that stalled
     // the game's render thread once before; see git history).
-    if ((g_shmPoll++ % 90) == 0 && !g_hudShm) openHudShm();
-    bool need = !g_h.uploaded;
-    if (g_hudShm && g_h.stagingMap) {
-        uint32_t s0 = g_hudShm->seq_start, s1 = g_hudShm->seq_end;
-        if (s0 == s1 && s0 != g_hudSeq &&
-            g_hudShm->w == KATWALK_HUD_W && g_hudShm->h == KATWALK_HUD_H) {
-            std::memcpy(g_h.stagingMap, (const void *)g_hudPx, KATWALK_HUD_BYTES);
-            if (g_hudShm->seq_start == s0 && g_hudShm->seq_end == s0) {  // still consistent
-                if (g_h.bgra) for (size_t i = 0; i < KATWALK_HUD_BYTES; i += 4)
-                    std::swap(g_h.stagingMap[i], g_h.stagingMap[i + 2]);
-                VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-                r.memory = g_h.stagingMem; r.size = VK_WHOLE_SIZE;
-                g_h.vk.FlushMappedRanges(g_h.vkDevice, 1, &r);
-                g_hudSeq = s0;
-                need = true;
-            }
+    const auto &surface = g_h.surface;
+    if ((g_shmPoll++ % 90) == 0) refreshHud();
+    uint32_t frameSeq = g_hudSeq;
+    bool need = !g_calibrating && g_hudFd < 0 && !g_h.uploaded;
+    if (g_hudFd >= 0 && copyHud(frameSeq)) {
+        if (g_h.bgra) for (size_t i = 0; i < surface.bytes(); i += 4)
+            std::swap(g_h.stagingMap[i], g_h.stagingMap[i + 2]);
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = g_h.stagingMem; r.size = VK_WHOLE_SIZE;
+        if (g_h.vk.FlushMappedRanges(g_h.vkDevice, 1, &r) != VK_SUCCESS) {
+            if (g_calibrating) g_scene.revision = 0;
+            return nullptr;
         }
+        need = true;
     }
+    if (!need && !g_h.uploaded) return nullptr;
     if (need) {
         uint32_t idx = 0;
         XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         if (XR_FAILED(g.nextAcquireImage(g_h.swapchain, &ai, &idx))) {
+            if (g_calibrating) g_scene.revision = 0;
             layer_log("HUD: acquireImage FAILED"); return nullptr;
         }
         XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         wi.timeout = XR_INFINITE_DURATION;
         if (XR_FAILED(g.nextWaitImage(g_h.swapchain, &wi))) {
-            g_h.failed = true; layer_log("HUD: waitImage FAILED - HUD disabled"); return nullptr;
+            layer_log("HUD: waitImage FAILED - HUD disabled");
+            releaseSession();
+            return nullptr;
         }
-        uploadTo(g_h.images[idx]);
-        if (std::getenv("KATWALK_HUD_DUMP")) readbackDump(g_h.images[idx]);
+        bool uploaded = uploadTo(g_h.images[idx]);
+        if (uploaded && g_h.readback) readbackDump(g_h.images[idx]);
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        g.nextReleaseImage(g_h.swapchain, &ri);
+        if (XR_FAILED(g.nextReleaseImage(g_h.swapchain, &ri)) || !uploaded) {
+            releaseSession();
+            return nullptr;
+        }
+        g_hudSeq = frameSeq;
         g_h.uploaded = true;
     }
+
+    if (g_calibrating && !roomPose(displayTime, panelW)) return nullptr;
 
     // ---- laser: ray-cast the POINTING hand's aim ray against the panel plane (world space) ----
     do {
         XrSpace aim = g_hand.aimSpace[g_cfg.hand ? 0 : 1];   // opposite of the anchor hand
-        if (aim == XR_NULL_HANDLE || !g.nextGetBool) break;
-        XrSpaceLocation la{XR_TYPE_SPACE_LOCATION};
-        if (XR_FAILED(g.nextLocateSpace(aim, g_h.localSpace, displayTime, &la)) ||
-            (la.locationFlags & REQ) != REQ) break;
+        XrPosef laser{};
+        if (!g.nextGetBool || !locate(aim, g_h.localSpace, displayTime, laser)) {
+            g_hand.dragging = false;
+            break;
+        }
         // panel basis in world space
         XrVector3f ax = qrot(panelW.orientation, {1, 0, 0});
         XrVector3f ay = qrot(panelW.orientation, {0, 1, 0});
         XrVector3f an = qrot(panelW.orientation, {0, 0, 1});
-        XrVector3f ro = la.pose.position;
-        XrVector3f rd = qrot(la.pose.orientation, {0, 0, -1});   // aim ray = -Z
+        XrVector3f ro = laser.position;
+        XrVector3f rd = qrot(laser.orientation, {0, 0, -1});   // aim ray = -Z
         XrVector3f rel{panelW.position.x - ro.x, panelW.position.y - ro.y, panelW.position.z - ro.z};
         float denom = rd.x*an.x + rd.y*an.y + rd.z*an.z;
         float px = -1.f, py = -1.f; uint32_t onPanel = 0;
@@ -1098,13 +1514,13 @@ const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime
                                ro.y + rd.y*t - panelW.position.y,
                                ro.z + rd.z*t - panelW.position.z};
                 float hw = g_cfg.width * 0.5f;
-                float hh = hw * (float)KATWALK_HUD_H / (float)KATWALK_HUD_W;
+                float hh = surface.heightMetres(hw);
                 float u = hit.x*ax.x + hit.y*ax.y + hit.z*ax.z;    // meters along panel X
                 float v = hit.x*ay.x + hit.y*ay.y + hit.z*ay.z;    // meters along panel Y (up)
                 if (u >= -hw && u <= hw && v >= -hh && v <= hh) {
                     onPanel = 1;
-                    px = (u / hw * 0.5f + 0.5f) * KATWALK_HUD_W;
-                    py = (0.5f - v / hh * 0.5f) * KATWALK_HUD_H;   // image y grows downward
+                    px = (u / hw * 0.5f + 0.5f) * surface.width;
+                    py = (0.5f - v / hh * 0.5f) * surface.height;   // image y grows downward
                 }
             }
         }
@@ -1116,36 +1532,29 @@ const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime
             return XR_SUCCEEDED(g.nextGetBool(s, &gi, &st)) && st.isActive && st.currentState;
         };
         bool trig = getb(g_hand.trigBool), sqz = getb(g_hand.sqzBool);
-        if (trig != g_hand.lastTrig)
-            laserEvent(trig ? KATWALK_LASER_DOWN : KATWALK_LASER_UP, KATWALK_BTN_TRIGGER, px, py, onPanel);
-        else if (sqz != g_hand.lastSqz)
-            laserEvent(sqz ? KATWALK_LASER_DOWN : KATWALK_LASER_UP, KATWALK_BTN_GRIP, px, py, onPanel);
-        else if (onPanel)
-            laserEvent(KATWALK_LASER_MOVE, KATWALK_BTN_TRIGGER, px, py, onPanel);
+        publishButtons(trig, sqz, px, py, onPanel);
 
         // ---- drag-to-move: hold GRIP while pointing at the panel; release to save ----
         if (sqz && !g_hand.lastSqz && onPanel && !g_hand.dragging && !g_cfg.locked) {
             // capture the panel pose relative to the pointing hand: panel = aim o dragOff
-            XrQuaternionf qi = qconj(la.pose.orientation);
-            XrVector3f d{panelW.position.x - la.pose.position.x,
-                         panelW.position.y - la.pose.position.y,
-                         panelW.position.z - la.pose.position.z};
+            XrQuaternionf qi = qconj(laser.orientation);
+            XrVector3f d{panelW.position.x - laser.position.x,
+                         panelW.position.y - laser.position.y,
+                         panelW.position.z - laser.position.z};
             g_hand.dragOff.orientation = qmul(qi, panelW.orientation);
             g_hand.dragOff.position = qrot(qi, d);
             g_hand.dragging = true;
             layer_log("HUD: drag start");
         } else if (!sqz && g_hand.lastSqz && g_hand.dragging) {
             g_hand.dragging = false;
-            if (anchorOk) {  // re-anchor: panel pose relative to the wrist, persisted to conf
-                XrQuaternionf qi = qconj(locW.pose.orientation);
-                XrVector3f d{panelW.position.x - locW.pose.position.x,
-                             panelW.position.y - locW.pose.position.y,
-                             panelW.position.z - locW.pose.position.z};
-                XrVector3f off = qrot(qi, d);
-                float rx, ry, rz;
-                eulerXYZFromQuat(qmul(qi, panelW.orientation), rx, ry, rz);
-                writeConfPose(off, rx, ry, rz);
-            } else layer_log("HUD: drag end but wrist not tracked - placement NOT saved");
+            XrQuaternionf qi = qconj(anchor.orientation);
+            XrVector3f d{panelW.position.x - anchor.position.x,
+                         panelW.position.y - anchor.position.y,
+                         panelW.position.z - anchor.position.z};
+            XrVector3f off = qrot(qi, d);
+            float rx, ry, rz;
+            eulerXYZFromQuat(qmul(qi, panelW.orientation), rx, ry, rz);
+            writeConfPose(off, rx, ry, rz);
         }
         g_hand.lastTrig = trig; g_hand.lastSqz = sqz;
         static uint32_t ldbg = 0;   // 1/s: is the ray/button pipeline alive at all?
@@ -1163,15 +1572,15 @@ const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime
     g_h.quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     g_h.quad.subImage.swapchain = g_h.swapchain;
     g_h.quad.subImage.imageRect.offset = {0, 0};
-    g_h.quad.subImage.imageRect.extent = {KATWALK_HUD_W, KATWALK_HUD_H};
+    g_h.quad.subImage.imageRect.extent = {int32_t(surface.width), int32_t(surface.height)};
     g_h.quad.subImage.imageArrayIndex = 0;
     g_h.quad.pose = panelW;                     // world-space panel pose riding the grip
-    g_h.quad.size = {g_cfg.width, g_cfg.width * (float)KATWALK_HUD_H / (float)KATWALK_HUD_W};
+    g_h.quad.size = {g_cfg.width, surface.heightMetres(g_cfg.width)};
 
     static uint64_t submitted = 0;
     if (submitted == 0) {
         char m[160]; std::snprintf(m, sizeof m,
-            "HUD: FIRST quad returned (space=VIEW pos %.2f %.2f %.2f size %.2fx%.2f m)",
+            "HUD: FIRST quad returned (space=LOCAL pos %.2f %.2f %.2f size %.2fx%.2f m)",
             g_h.quad.pose.position.x, g_h.quad.pose.position.y, g_h.quad.pose.position.z,
             g_h.quad.size.width, g_h.quad.size.height);
         layer_log(m);
@@ -1184,21 +1593,64 @@ const XrCompositionLayerBaseHeader *prepareFrame(XrSession s, XrTime displayTime
     return (const XrCompositionLayerBaseHeader *)&g_h.quad;
 }
 
-void destroy() {
-    std::lock_guard<std::mutex> lk(g_hmtx);
+// Called with g_hmtx held, including during partial initialization.
+void releaseSession() {
     if (g_h.queue && g_h.vk.QueueWaitIdle) g_h.vk.QueueWaitIdle(g_h.queue);
+    if (g_h.stagingMap) g_h.vk.UnmapMemory(g_h.vkDevice, g_h.stagingMem);
+    if (g_h.cmdPool) g_h.vk.DestroyCommandPool(g_h.vkDevice, g_h.cmdPool, nullptr);
+    if (g_h.staging) g_h.vk.DestroyBuffer(g_h.vkDevice, g_h.staging, nullptr);
+    if (g_h.stagingMem) g_h.vk.FreeMemory(g_h.vkDevice, g_h.stagingMem, nullptr);
+    if (g_h.readback) g_h.vk.DestroyBuffer(g_h.vkDevice, g_h.readback, nullptr);
+    if (g_h.readbackMem) g_h.vk.FreeMemory(g_h.vkDevice, g_h.readbackMem, nullptr);
+    if (g_scene.atlas && g.nextDestroySwapchain) g.nextDestroySwapchain(g_scene.atlas);
+    g_scene = {};
     if (g_h.swapchain && g.nextDestroySwapchain) g.nextDestroySwapchain(g_h.swapchain);
     if (g_h.viewSpace && g.nextDestroySpace) g.nextDestroySpace(g_h.viewSpace);
     if (g_h.localSpace && g.nextDestroySpace) g.nextDestroySpace(g_h.localSpace);
-    // Vulkan objects belong to the app's device; we let process teardown reclaim them rather
-    // than risk destroying with a partially-loaded fn table. Reset our state for a clean re-init.
     if (g_h.vkLib) dlclose(g_h.vkLib);
     g_h = State{};
-    // grip spaces + attachment die with the session; the action set is instance-level and stays
-    g_hand.gripSpace[0] = g_hand.gripSpace[1] = XR_NULL_HANDLE;
+
+    // Keep instance-level actions, but never let poses or button edges outlive the session.
+    for (auto *spaces : {g_hand.gripSpace, g_hand.aimSpace}) {
+        for (int h = 0; h < 2; ++h) {
+            if (spaces[h] && g.nextDestroySpace) g.nextDestroySpace(spaces[h]);
+            spaces[h] = XR_NULL_HANDLE;
+        }
+    }
     g_hand.attached = false;
     g_hand.visible = false;
     g_hand.holdCnt = 0;
+    g_hand.lastTrig = g_hand.lastSqz = g_hand.dragging = false;
+    g_hand.dragOff = {};
+    g_roomYaw = {0, 0, 0, 1};
+    g_roomSubmitted = false;
+    g_cfg = HudCfg{};
+    g_cfgMtime = 0;
+    g_syncCalls = 0;
+    g_cfgPoll = g_hudSeq = g_shmPoll = g_laserSeq = g_posesSeq = 0;
+    if (g_hudFd >= 0) ::close(g_hudFd);
+    g_hudFd = -1;
+    if (g_settingsFd >= 0) ::close(g_settingsFd);
+    g_settingsFd = -1;
+    if (g_buttons) {
+        __atomic_store_n(&g_buttons->generation, 0, __ATOMIC_RELEASE);
+        munmap(g_buttons, sizeof(*g_buttons));
+        ::close(g_buttonFd);
+        g_buttonFd = -1;
+        g_buttons = nullptr;
+    }
+    if (g_laser) munmap(g_laser, sizeof(*g_laser));
+    if (g_poses) munmap(g_poses, sizeof(*g_poses));
+    g_laser = nullptr;
+    g_poses = nullptr;
+}
+
+void destroy(XrSession session = XR_NULL_HANDLE) {
+    std::lock_guard<std::mutex> lk(g_hmtx);
+    if (session && g_h.session && session != g_h.session) return;
+    releaseSession();
+    std::lock_guard<std::mutex> guard(g_stickMutex);
+    g_stick.reset();
 }
 
 } // namespace hud
@@ -1220,13 +1672,20 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(
     static uint32_t dbgN = 0;
     bool dbg = (dbgN++ % 90) == 0;   // 1/s: what the app submits + whether we appended
     if (quad && frameEndInfo && g.nextEndFrame) {
-        std::vector<const XrCompositionLayerBaseHeader *> layers(
-            frameEndInfo->layers, frameEndInfo->layers + frameEndInfo->layerCount);
+        std::vector<const XrCompositionLayerBaseHeader *> layers;
+        if (frameEndInfo->layerCount)
+            layers.assign(frameEndInfo->layers, frameEndInfo->layers + frameEndInfo->layerCount);
+        const auto &scene = hud::g_scene;
+        if (g_calibrating && scene.count + layers.size() + 1 <= scene.limit) {
+            for (size_t i = 0; i < scene.count; ++i)
+                layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&scene.layers[i]));
+        }
         layers.push_back(quad);
         XrFrameEndInfo ni = *frameEndInfo;
         ni.layerCount = (uint32_t)layers.size();
         ni.layers = layers.data();
         XrResult res = g.nextEndFrame(session, &ni);
+        if (g_calibrating && res == XR_SUCCESS) hud::g_roomSubmitted = true;
         if (dbg) {
             char m[128]; std::snprintf(m, sizeof m,
                 "HUD: endFrame app_layers=%u type0=%d + quad -> res=%d",
@@ -1245,8 +1704,57 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrEndFrame(
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroySession(XrSession session) {
-    hud::destroy();
+    {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        sprint::sessions.erase(session);
+        g_game.close(session);
+    }
+    hud::destroy(session);
     return g.nextDestroySession ? g.nextDestroySession(session) : XR_SUCCESS;
+}
+
+// Fallback for apps without XR_KHR_convert_timespec_time. Keep the last frame
+// estimate in the runtime's clock domain rather than guessing its epoch.
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrWaitFrame(
+        XrSession session, const XrFrameWaitInfo *info, XrFrameState *frame) {
+    XrResult r = g.nextWaitFrame(session, info, frame);
+    if (r == XR_SUCCESS && frame) {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        g_game.frame(session);
+        sprint::sessions[session].frameTime = frame->predictedDisplayTime - frame->predictedDisplayPeriod;
+    }
+    return r;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateAction(
+        XrActionSet set, const XrActionCreateInfo *ci, XrAction *action) {
+    XrResult r = g.nextCreateAction(set, ci, action);
+    if (r == XR_SUCCESS && ci && ci->actionType == XR_ACTION_TYPE_BOOLEAN_INPUT && action) {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        sprint::actions[*action] = {set, ci->countSubactionPaths != 0};
+    }
+    return r;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyAction(XrAction action) {
+    XrResult r = g.nextDestroyAction(action);
+    if (r == XR_SUCCESS) {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        sprint::forget(action);
+    }
+    return r;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyActionSet(XrActionSet set) {
+    XrResult r = g.nextDestroySet(set);
+    if (r == XR_SUCCESS) {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        for (auto it = sprint::actions.begin(); it != sprint::actions.end(); ) {
+            auto current = it++;
+            if (current->second.set == set) sprint::forget(current->first);
+        }
+    }
+    return r;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrSuggestInteractionProfileBindings(
@@ -1282,9 +1790,17 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrAttachSessionActionSets(
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrSyncActions(
         XrSession session, const XrActionsSyncInfo *si) {
-    if (g_hudEnabled && si) return hud::syncWithOurs(session, si);
-    return g.nextSyncActions ? g.nextSyncActions(session, si)
-                             : XR_ERROR_FUNCTION_UNSUPPORTED;
+    XrResult r = g_hudEnabled && si ? hud::syncWithOurs(session, si)
+               : g.nextSyncActions ? g.nextSyncActions(session, si) : XR_ERROR_FUNCTION_UNSUPPORTED;
+    sprint::sync(session, r);
+    return r;
+}
+
+XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateBoolean(
+        XrSession session, const XrActionStateGetInfo *gi, XrActionStateBoolean *state) {
+    XrResult r = g.nextGetBool ? g.nextGetBool(session, gi, state) : XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (r == XR_SUCCESS && gi && state) sprint::merge(session, *gi, *state);
+    return r;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(
@@ -1317,13 +1833,25 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetActionStateVector2f(
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrDestroyInstance(XrInstance instance) {
     PFN_xrDestroyInstance n = g.nextDestroyInstance;
     {
+        std::lock_guard<std::mutex> lock(sprint::mutex);
+        sprint::sessions.clear();
+        sprint::actions.clear();
+        g_game.close();
+    }
+    {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_leftThumb.clear();
         g_rightThumb.clear();
     }
-    hud::g_hand = hud::HandState{};  // action set/action/spaces die with the instance
-    if (g_map) { munmap(const_cast<KatInput *>(g_map), sizeof(KatInput)); g_map = nullptr; }
-    if (g_fd >= 0) { ::close(g_fd); g_fd = -1; }
+    hud::destroy();
+    hud::g_hand = hud::HandState{};
+    g_recenterSeq = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_logmtx);
+        if (g_log) std::fclose(g_log);
+        g_log = nullptr;
+        g_logTried = false;
+    }
     return n ? n(instance) : XR_SUCCESS;
 }
 
@@ -1341,6 +1869,34 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrPollEvent(
 XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetInstanceProcAddr(
         XrInstance instance, const char *name, PFN_xrVoidFunction *function) {
     if (name && function) {
+        if (std::strcmp(name, "xrGetActionStateBoolean") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrGetActionStateBoolean);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrSyncActions") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSyncActions);
+            return XR_SUCCESS;
+        }
+        if (std::strcmp(name, "xrDestroySession") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroySession);
+            return XR_SUCCESS;
+        }
+        if (g.nextCreateAction && std::strcmp(name, "xrCreateAction") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrCreateAction);
+            return XR_SUCCESS;
+        }
+        if (g.nextDestroyAction && std::strcmp(name, "xrDestroyAction") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyAction);
+            return XR_SUCCESS;
+        }
+        if (g.nextDestroySet && std::strcmp(name, "xrDestroyActionSet") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroyActionSet);
+            return XR_SUCCESS;
+        }
+        if (g.nextWaitFrame && std::strcmp(name, "xrWaitFrame") == 0) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrWaitFrame);
+            return XR_SUCCESS;
+        }
         if (std::strcmp(name, "xrGetActionStateVector2f") == 0) {
             *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrGetActionStateVector2f);
             return XR_SUCCESS;
@@ -1366,16 +1922,8 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrGetInstanceProcAddr(
                 *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrEndFrame);
                 return XR_SUCCESS;
             }
-            if (std::strcmp(name, "xrDestroySession") == 0) {
-                *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrDestroySession);
-                return XR_SUCCESS;
-            }
             if (std::strcmp(name, "xrAttachSessionActionSets") == 0) {
                 *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrAttachSessionActionSets);
-                return XR_SUCCESS;
-            }
-            if (std::strcmp(name, "xrSyncActions") == 0) {
-                *function = reinterpret_cast<PFN_xrVoidFunction>(katwalk_xrSyncActions);
                 return XR_SUCCESS;
             }
         }
@@ -1426,12 +1974,31 @@ XRAPI_ATTR XrResult XRAPI_CALL katwalk_xrCreateApiLayerInstance(
     load("xrCreateActionSpace",                 reinterpret_cast<PFN_xrVoidFunction *>(&g.nextCreateActionSpace));
     load("xrLocateSpace",                       reinterpret_cast<PFN_xrVoidFunction *>(&g.nextLocateSpace));
     load("xrGetActionStateBoolean",             reinterpret_cast<PFN_xrVoidFunction *>(&g.nextGetBool));
+    load("xrEnumerateBoundSourcesForAction",    reinterpret_cast<PFN_xrVoidFunction *>(&g.nextSources));
+    load("xrDestroyAction",                     reinterpret_cast<PFN_xrVoidFunction *>(&g.nextDestroyAction));
+    load("xrDestroyActionSet",                  reinterpret_cast<PFN_xrVoidFunction *>(&g.nextDestroySet));
+    load("xrWaitFrame",                         reinterpret_cast<PFN_xrVoidFunction *>(&g.nextWaitFrame));
+    g.nextConvertTime = nullptr;
+    for (uint32_t i = 0; info && i < info->enabledExtensionCount; ++i)
+        if (std::strcmp(info->enabledExtensionNames[i], XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME) == 0)
+            load("xrConvertTimespecTimeToTimeKHR", reinterpret_cast<PFN_xrVoidFunction *>(&g.nextConvertTime));
 
     if (g.nextStringToPath)
         g.nextStringToPath(*instance, "/user/hand/right", &g.rightHand);
 
     g.instance = *instance;
-    g_hudEnabled = (std::getenv("KATWALK_NO_HUD") == nullptr);
+    g_game.name.clear();
+    if (info) {
+        const char *name = info->applicationInfo.applicationName;
+        size_t length = strnlen(name, XR_MAX_APPLICATION_NAME_SIZE);
+        if (length < XR_MAX_APPLICATION_NAME_SIZE) g_game.name.assign(name, length);
+    }
+    const char *room = std::getenv("KATWALK_CALIBRATION_DIR");
+    g_calibrating = room && *room == '/' && g_game.name == "KAT Walk Calibration";
+    g_sharedDir = g_calibrating ? room : transport::sharedDir;
+    g_stickDirs = transport::paths();
+    sprint::initPaths();
+    g_hudEnabled = g_calibrating || std::getenv("KATWALK_NO_HUD") == nullptr;
     layer_log(std::string("layer attached v") + KATWALK_VERSION +
               (g_hudEnabled ? " (locomotion + wrist HUD)"
                             : " (locomotion only, HUD off via KATWALK_NO_HUD)"));
@@ -1461,3 +2028,5 @@ KAT_EXPORT XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderApiLayerInterface(
     apiLayerRequest->createApiLayerInstance = katwalk_xrCreateApiLayerInstance;
     return XR_SUCCESS;
 }
+
+#include "room.h"

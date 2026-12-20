@@ -8,12 +8,16 @@ OPENXR ?= openxr/headers
 CXX    ?= g++
 # single source of truth: the version literal lives only in katwalk/__init__.py
 VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' ../katwalk/__init__.py)
+SOURCES = src/layer.cpp src/katwalk_shm.h src/transport.h src/room.h src/practice.h Makefile ../katwalk/__init__.py \
+          $(OPENXR)/openxr.h $(OPENXR)/openxr_loader_negotiation.h \
+          $(OPENXR)/openxr_platform.h $(OPENXR)/openxr_platform_defines.h
+SOURCE_HASH = $(shell cat $(SOURCES) | sha256sum | cut -d' ' -f1)
 CXXFLAGS = -std=c++17 -O2 -g -fPIC -Wall -Wextra -Wno-missing-field-initializers -DKATWALK_VERSION='"$(VERSION)"' -isystem $(OPENXR)
 # self-contained: don't depend on the host's libstdc++/libgcc
 LDFLAGS  = -static-libstdc++ -static-libgcc
 OUT = bin/libkatwalk_xr_layer.so
 
-$(OUT): src/layer.cpp src/katwalk_shm.h
+$(OUT): $(SOURCES)
 	@mkdir -p $(dir $(OUT))
 	@printf '#include <vulkan/vulkan.h>\n' | $(CXX) -fsyntax-only -x c++ - 2>/dev/null || { \
 	  echo ""; \
@@ -22,7 +26,7 @@ $(OUT): src/layer.cpp src/katwalk_shm.h
 	  echo "toolbox/container that provides them."; \
 	  echo ""; \
 	  exit 1; }
-	$(CXX) $(CXXFLAGS) -shared $< -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) -DKATWALK_SOURCE_HASH='"$(SOURCE_HASH)"' -shared $< -o $@ $(LDFLAGS)
 	@echo "built $@"
 
 clean:

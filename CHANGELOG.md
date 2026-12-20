@@ -1,8 +1,74 @@
 # Changelog
 
-All notable changes to this project are documented here, following
-[Keep a Changelog](https://keepachangelog.com/). Versions are pre-1.0 - the whole project is
-still pre-alpha; these are internal milestones, not stable releases.
+KAT Walk is still in development. The dates below mark project milestones.
+For current installation instructions, see [Quick Start](README.md#quick-start).
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-20
+
+KAT Walk now has a Linux desktop app, a VR practice track and settings
+for individual games.
+
+**Upgrading from 0.2.0?** Close your game and stop KAT Walk. Follow the
+[desktop installation steps](README.md#quick-start), then open the **Setup**
+tab and choose **Update Layer** if offered. Restart your game afterward.
+
+### Added
+
+- [Desktop] Start and stop sessions from **Live**, check your sensors and
+  see how far your steps push the virtual stick. Closing the window keeps
+  the session running.
+- [Setup] Check USB access, identify unrecognized KAT devices and install,
+  update or repair the OpenXR layer. KAT Walk remembers your Distrobox name.
+- [Setup] Copy launch settings for Proton games. If you use WiVRn, you can
+  include its settings, open its dashboard and check the headset connection.
+- [Calibration] A guided walk in VR measures your shoe angles and uses your
+  brisk walking pace to suggest when sprinting should start. Try the
+  settings on a practice track before saving.
+- [Profiles] KAT Walk recognizes games by their OpenXR name. You can save
+  a walking multiplier and sprint button for each game.
+- [Sprint] Automatic sprint is off by default. When you enable it for a
+  game, KAT Walk holds the sprint button after two fast steps in a row,
+  one with each foot.
+- [Live] See your heart rate when wearing the armband. The seat’s last
+  position and battery estimate stay visible while it sleeps.
+- [History] Review steps, active time and estimates of distance, average
+  speed and peak speed. The timeline shows speed alongside heart rate
+  when available. Records stay on your PC.
+
+### Changed
+
+- [Tuning] Try changes on the desktop or your wrist. Choose **Save** to
+  keep them or **Revert** to go back to your saved settings.
+- [Profiles] All games share your shoe angles, movement filter, responsiveness
+  and sprint thresholds. On upgrade, KAT Walk uses the existing values from
+  your active profile.
+- [Wrist panel] Recenter from any tab. The panel starts locked in place.
+  To move it, open **Setup** on your wrist and turn off **Drag lock**.
+
+### Fixed
+
+- [Tracking] If either shoe or the direction sensor stops reporting,
+  movement and auto-walk stop. If only headset tracking drops out, KAT Walk
+  uses the direction your body faces.
+- [Receiver] **Live** distinguishes a silent sensor from one sending invalid
+  readings. If invalid readings persist, KAT Walk tries to reconnect a
+  recognized receiver once. You can retry without ending the session.
+- [OpenXR] Fixed a library compatibility issue that could make Proton games
+  open on the desktop instead of in VR.
+- [Wrist panel] The panel now hides based on the distance from your hand
+  to your headset, even when the game runs in a sandbox.
+
+### Removed
+
+- [Browser] The desktop app replaces the web tuner and recording page.
+  Use **Tuning** for profiles and **Setup → Motion Capture** for recordings.
+
+### Security
+
+- [Controls] Local apps now need permission from the running session to
+  read live data or change settings. The wrist panel connects automatically.
 
 ## [0.2.0] - 2026-07-12
 

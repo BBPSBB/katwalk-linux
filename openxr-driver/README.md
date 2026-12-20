@@ -1,44 +1,60 @@
-# katwalk-linux OpenXR driver (`openxr-driver/`)
+# How KAT Walk works with OpenXR
 
-The game injector: the single VR-facing native component of katwalk-linux. It injects locomotion
-into games AND displays the in-VR wrist HUD (rendered by `katwalk/overlay_xr.py`, shipped over
-shared memory). Works on any OpenXR runtime - WiVRn, Monado, or SteamVR's OpenXR; OpenVR games
-reach it through an OpenVR-to-OpenXR shim (xrizer / OpenComposite).
+To install or update the layer, open [Setup in the desktop app](../docs/SETUP.md).
+Restart the game afterward. OpenXR loads the layer when the game starts.
 
-Technically this is an OpenXR **implicit API layer** ("driver" here just means the thing that feeds
-locomotion into a game). It loads into every OpenXR app, native and Proton, and injects the walk
-vector into the left thumbstick the game already reads, so there is no in-game binding to set up.
+## How input reaches the game
 
-Live input comes from `katwalkd` over a shared-memory file (`/tmp/katwalk/input`, with
-`$XDG_RUNTIME_DIR/katwalk/input` as the non-sandbox path; see `../katwalk/io/driverlink.py`).
+The layer runs inside the game. When the game asks for the position of the
+left stick, the layer combines your steps with the position of the physical
+stick. You can still use the controller while you’re on the treadmill.
 
-## Build
-Needs a C++ toolchain (g++, make) and the OpenXR headers (vendored in `openxr/headers/`, see
-`../THIRD_PARTY_LICENSES.md`). Run:
-```sh
-make
-```
-Output: `bin/libkatwalk_xr_layer.so` (statically links libstdc++/libgcc).
-
-## Install / uninstall
-```sh
-./install.sh      # installs it as a per-user implicit layer
-./uninstall.sh    # removes it
-```
-It attaches when the game launches. Turn it off without uninstalling with
-`export DISABLE_KATWALK_XR_LAYER=1`. Verify it loaded with
-`grep -l libkatwalk_xr_layer /proc/*/maps`.
-
-## Run
-```sh
-python3 -m katwalk.daemon   # from the repo root; default output feeds this driver + head-relative
+```mermaid
+flowchart TD
+    App["KAT Walk"] -->|Stick position and sprint button| Layer["OpenXR layer inside the game"]
+    Layer -->|Game name and headset direction| App
+    App <-->|Readings and settings| Wrist["Wrist panel"]
+    Wrist -->|Panel image| Layer
+    Layer -->|Pointer and clicks| Wrist
 ```
 
-## Layout
-```
-src/layer.cpp          layer source (injects the stick into the left thumbstick action)
-Makefile               g++ build (static libstdc++/libgcc)
-bin/libkatwalk_xr_layer.so   (build output, git-ignored)
-openxr/headers/        vendored OpenXR headers
-install.sh / uninstall.sh
-```
+- **Direction.** [The receiver code](../katwalk/daemon.py) combines shoe
+  movement with the angle of the waist ring. KAT Walk then [subtracts the
+  headset angle](../katwalk/core/fusion.py) so that looking around doesn’t
+  change your path in a game with head-relative movement.
+- **Stick input.** [The layer](src/layer.cpp) compares each axis separately.
+  If you walk forward and push the stick sideways, you move diagonally.
+  If both inputs affect the same axis, the larger deflection wins.
+- **Sprint.** The layer waits for KAT Walk to load the game’s settings
+  before it can press a button. When you stop running, a button you’re
+  still holding on the controller stays pressed.
+- **Wrist panel.** [The renderer](../katwalk/overlay_xr.py) draws the
+  controls. The layer places them on your wrist, checks the distance to
+  your headset and reports where you point and click. The panel needs
+  Vulkan. The [shared data formats](src/katwalk_shm.h) describe the
+  messages the app and layer exchange.
+
+## Calibration
+
+[Calibrate in VR](../docs/PLAY.md#calibrate-in-vr) opens a separate
+[OpenXR app](src/room.h) with a [practice track](src/practice.h). During a
+session, the desktop app sends it live sensor readings and pauses game
+input and history. Otherwise, the calibration app reads the receiver
+directly.
+
+The calibration app requires the native Linux OpenXR loader, Vulkan and
+an OpenXR runtime that supports `XR_KHR_vulkan_enable2`.
+
+## Troubleshooting the layer
+
+If Live still says **Ready · waiting for a game**, check the
+[game’s launch settings](../docs/SETUP.md#game-environment). The game needs
+to be able to read the layer and access `/tmp/katwalk`.
+
+Setup installs `libkatwalk_xr_layer.so` and `katwalk_locomotion.json` in
+`openxr/1/api_layers/implicit.d/` under your user data folder.
+To test a game without the layer, set `DISABLE_KATWALK_XR_LAYER=1` in
+that game’s environment and restart it.
+
+To remove the layer for your user, close your OpenXR apps and run
+`./openxr-driver/uninstall.sh` from the source folder.

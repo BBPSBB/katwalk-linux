@@ -1,218 +1,85 @@
-# katwalk-linux
+# KAT Walk for Linux
 
-Native Linux locomotion for the KAT Walk C2+ ("plus Enhanced" / "plusE") VR treadmill. It reads
-the shoe and body sensors over USB, turns your walking into a thumbstick, and feeds that into
-your OpenXR games. No Wine, no Windows, no KAT Gateway.
+Use your **KAT Walk C2+** to walk around in VR games on Linux. Take a step
+and the game responds as if you’d pushed the left stick. Turn your head
+to look around while you keep walking straight.
 
-> **Status: pre-alpha, and genuinely rough.** The core works: it connects to the treadmill,
-> decodes the sensors, and drives locomotion in real games. But this is a work in progress held
-> together with developer scaffolding. The web tuner UI is crude and mostly for my own debugging,
-> half of `tools/` is dev and capture leftovers, and direction and speed feel still need dialing
-> in. It has only been built and tested against a single unit on one machine. If you have a C2+
-> and a Linux VR setup, testing and issues are very welcome.
+[Quick Start](#quick-start) · [Game setup](docs/SETUP.md#game-environment) · [Calibration](docs/PLAY.md#calibrate-in-vr) · [Updates](docs/SETUP.md#updating) · [Roadmap](PLAN.md)
 
-## Heads up: tested on one unit (N=1)
+![Live shows a connected headset, the running game, both shoes, sensor batteries and heart rate.](docs/desktop.png)
 
-Everything here about the hardware (the USB vendor and product ids, the frame format, the connect
-and keepalive sequences, the sleep behavior) was observed on one KAT Walk C2+ plusE, on one
-machine (Bazzite / Fedora), worked out by watching the USB traffic. It is not an official spec.
-Your unit, firmware, or distro may differ. If something does not match, please open an issue with
-your `lsusb` output and what you see. That is how this gets more general.
+*The dashed arrow shows where you’re facing. The solid arrow shows where
+you’re going and how far you’re pushing the virtual stick (73% here).
+Screenshots use simulated readings.*
 
-## What you need
+## How it connects
 
-- A KAT Walk C2+ (the "plusE" variant) plugged in over USB.
-- Linux with any OpenXR runtime driving your headset (WiVRn, Monado, or SteamVR's OpenXR).
-  This was built on Bazzite/Fedora with a Quest over WiVRn. Other setups should work but are
-  untested.
-- Python 3.
-- A C++ toolchain (`g++`, `make`) to build the OpenXR layer (the game injector). On an
-  immutable distro like Bazzite, do the builds inside a `distrobox`/`toolbox` that has them,
-  not by layering packages onto the host.
+Plug the treadmill into your PC by USB. Connect your headset and launch
+games the way you normally do. KAT Walk reads the sensors directly, so
+you don’t need KAT Gateway.
 
-## Setup (one time)
+```mermaid
+flowchart LR
+    Base["C2+ treadmill"] -->|USB| App["KAT Walk"]
+    App -->|Left stick| Game["VR game"]
+    Launcher["Your launcher"] -->|Starts| Game
+    Game <--> Runtime["OpenXR runtime"]
+    Runtime <--> Headset["Headset"]
+```
 
-Do these in order. Steps 1 to 3 are always needed. Step 4 is how movement actually reaches your
-games, so pick the path(s) that match them.
+Tested on one C2+ (plusE) with Bazzite, WiVRn and a Quest. You can use
+other OpenXR runtimes. For OpenVR games you’ll need xrizer or OpenComposite
+to translate the game’s controls to OpenXR.
 
-**1. Get the code**
+## Quick Start
+
+### Install once
+
+Download and extract the source archive or clone this repository. Keep
+the folder after installation because the app runs from it. You’ll need
+internet access, Python 3.10 or later and either `uv` or both `venv` and `pip`.
+
+Open a terminal in that folder on your desktop, outside any container.
+Run this as your regular user.
+
 ```sh
-git clone https://github.com/BBPSBB/katwalk-linux
-cd katwalk-linux
+python3 install_desktop.py
 ```
 
-**2. Python environment.** The daemon core is stdlib only; the venv adds Pillow (HUD rendering)
-and pyusb (device wake). The overlay is pure Python, nothing to compile.
-```sh
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-```
+1. Turn on the base and open **KAT Walk** from your desktop’s app menu.
+   Click the **Setup** tab at the top of the window. If you see
+   **Enable Device Access**, click it and approve the request.
+2. Follow the [build instructions for your desktop](docs/SETUP.md#build-tools),
+   then choose **Build and Install**. This adds the OpenXR layer that
+   sends your steps to games.
+3. If you use WiVRn, scroll down to **Game environment** and check **Use WiVRn**.
+   Click the **Live** tab at the top of the KAT Walk window, then **Open WiVRn**.
+   In your headset, open WiVRn and select your PC.
+4. If you play through Proton, check [which launch settings you need](docs/SETUP.md#game-environment).
 
-**3. udev rules** so the tools reach the device without sudo (HID + uinput). Read the files first:
-the device id in `70-katvr.rules` is from my one unit and may not match yours.
-```sh
-sudo install -m644 udev/70-katvr.rules udev/71-katvr-uinput.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger
-```
+### Start playing
 
-**4. Get walking into your games.** The daemon computes a thumbstick vector and publishes it over
-shared memory; the **OpenXR layer** (an implicit API layer that loads into every OpenXR game,
-Proton included) reads it and injects it into the left thumbstick - no in-game binding needed. The
-same layer draws the in-VR HUD. It compiles with the C++ toolchain from above (plus the
-`vulkan-headers` and `openxr` dev headers; see the toolchain note about building inside a
-distrobox/toolbox on immutable distros) and statically links libstdc++/libgcc:
-```sh
-cd openxr-driver && make   # builds bin/libkatwalk_xr_layer.so
-./install.sh               # installs it as a per-user implicit layer
-cd ..
-```
-`make` refuses to build without those headers and tells you what to install. It attaches when the
-game launches. Turn it off without uninstalling with `export DISABLE_KATWALK_XR_LAYER=1`.
+1. Open **KAT Walk** on your PC. Click **Live**, the first tab at the top
+   of the window. If you see **Live Session**, you’re already there.
+2. Connect your headset and move both shoes to wake them. Click **Start Session**
+   in the upper right. If the button says **Open Setup** instead, click it
+   and [finish setup](docs/SETUP.md) first.
+   Wait for **Treadmill streaming** under **Live Session**.
+3. For your first walk, you can open the **Tuning** tab and click
+   [Calibrate in VR](docs/PLAY.md#calibrate-in-vr), or try the defaults.
+4. Launch the game. Choose **smooth movement** with the **left stick**
+   and **head-relative** direction if available.
+5. Face forward, raise your left wrist and select **Recenter** with the
+   right trigger. You can also click **Recenter** on the **Live** tab.
 
-(An experimental OpenVR treadmill-role driver used to live in this repo as an alternative path; it
-was removed to keep one maintained path. OpenVR games work through the same OpenXR layer when run
-via an OpenVR-to-OpenXR shim such as xrizer or OpenComposite.)
+Closing the window keeps the session running. When you’re done, reopen
+KAT Walk and click **Stop Session** on the **Live** tab.
 
-## Running it
+| [Practice in VR](docs/PLAY.md#calibrate-in-vr) | [Session history](docs/PLAY.md#session-history) |
+| --- | --- |
+| [![Try your new settings on the practice track.](docs/practice.png)](docs/practice.png) | [![Walking speed and heart rate during a session.](docs/history.png)](docs/history.png) |
+| Try walking and running before you save. | See how far you walked and when you took breaks. |
 
-With the base on, and the shoes and rotating base powered so they stream:
-```sh
-./run
-```
-That starts both pieces: the daemon (treadmill to the OpenXR layer over shared memory) and the
-overlay runner (the wrist HUD where you recenter and tune - it appears inside whatever OpenXR
-game you launch). Stand facing forward, recenter, and walk. Ctrl-C stops both and sleeps the
-device cleanly. HUD placement/gating lives in `~/.config/katwalk/hud.conf`: drag the panel
-in-VR (point the other hand, hold grip) or edit the file - it reloads live.
+[Setup and troubleshooting](docs/SETUP.md) · [Game profiles and sprint](docs/PLAY.md#game-profiles) · [Hardware](docs/HARDWARE.md) · [How the OpenXR layer works](openxr-driver/README.md)
 
-To run them separately in two terminals instead:
-```sh
-.venv/bin/python -m katwalk.daemon     # reads the treadmill, feeds the OpenXR layer
-.venv/bin/python -m katwalk.overlay_xr # the in-VR overlay (frames + clicks via the layer)
-```
-Publishing the stick to the OpenXR layer over shared memory (and reading your head yaw so movement follows your
-body, not your gaze) is the default, so the daemon needs no flags for normal use. The only knobs:
-`--output {vr,gamepad,none}` (default `vr`; `gamepad` drives a virtual Xbox pad, `none` disables
-output) and `--port`.
-
-### Getting it into your game (native vs. Proton)
-
-`./run` starts the daemon and the overlay, but how they reach a *game* depends on how that game is
-sandboxed:
-
-- **Native Linux OpenXR games**: nothing extra. The implicit layer loads automatically and reads
-  katwalk's shared memory directly. Launch the game and the wrist overlay appears; walking drives
-  the thumbstick.
-- **Proton games (Steam, Heroic/umu, ...)**: these run inside the Steam Linux Runtime container
-  (pressure-vessel), which by default hides two things the game needs from the host:
-  1. **your headset's OpenXR runtime** (WiVRn, Monado, ...) - without it the game can't enter VR
-     at all, and usually opens flatscreen on the desktop;
-  2. **katwalk's runtime dir `/tmp/katwalk`** - the channel the overlay frames, the pointer
-     clicks, and the locomotion stick travel through into the sandbox.
-
-  You expose both in the game's launch options. With Steam's `%command%` placeholder:
-  ```
-  PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 PRESSURE_VESSEL_FILESYSTEMS_RW=/tmp/katwalk %command%
-  ```
-  `IMPORT_OPENXR_1_RUNTIMES` pulls your active OpenXR runtime into the container;
-  `FILESYSTEMS_RW` bind-mounts paths in (colon-separated). If your runtime is itself a flatpak
-  (WiVRn is), its socket lives in the flatpak's data dir, so add that dir to the list too:
-  ```
-  PRESSURE_VESSEL_FILESYSTEMS_RW=/path/to/your/runtime/dir:/tmp/katwalk
-  ```
-  Your runtime's own setup guide usually gives you the exact import string to paste; treat the
-  above as the shape of it. Heroic/umu use the same pressure-vessel variables; set them as
-  environment variables on the game rather than via `%command%`.
-
-If a Proton game launches flatscreen, or into VR but with no overlay and no walking, it is almost
-always one of these two exports missing (the container hiding the runtime or `/tmp/katwalk`), not a
-katwalk bug.
-
-### Device detection (any C2 variant)
-
-The daemon finds the treadmill by role name, not a fixed USB id, so it works across C2 variants
-whose receiver has a different product id (C2 core `3f37`, C2+ `2f37`, this author's unit `3f12`,
-and so on). If it can't find your device, or you have several units attached and want to pin a
-specific one, run the setup wizard, which lists what it sees and lets you pick:
-```sh
-.venv/bin/python -m katwalk.configure       # interactive; or --auto to just accept detection
-```
-It saves your choice (pinned by serial) to `~/.config/katwalk/device.json`. If your unit doesn't
-show up at all, check `lsusb | grep c4f4` and open an issue with the output.
-
-### Just poking at the sensors (no VR)
-
-Run with `--output none` and open the web page in a browser. Heads up, this web UI is crude
-developer scaffolding, not a real interface:
-```sh
-.venv/bin/python -m katwalk.daemon --output none    # then open http://localhost:8770
-```
-
-## How it works
-
-```
-katwalk/daemon.py (the daemon)
-  hidraw reader -> frame parser -> locomotion model -> stick vector (+ HMD yaw)
-        |
-        +-- web tuner + live sliders (katwalk/web/tuner.html)
-        +-- output (--output, default vr):
-              vr       -> shared-memory stick file, read by the OpenXR layer (openxr-driver/)
-              gamepad  -> a virtual Xbox pad (uinput)
-              none     -> nothing; just the web tuner
-
-  katwalk/overlay_xr.py : the in-VR overlay runner. Polls /state, ships rendered frames to the
-                        OpenXR layer over shared memory, and feeds laser clicks back into the
-                        tabs/steppers. katwalk/overlay.py is the pure-Pillow renderer it uses.
-```
-
-- Speed comes from how fast the grounded foot slides on the deck (optical slip velocity), low-pass
-  smoothed. It is not step-cadence based. Sprint is decided by speed crossing a threshold, not by
-  cadence; cadence is measured only as a readout on the HUD for now - probably buggy
-- Direction is body relative: you move where your body faces (waist sensor heading plus the foot
-  slip angle), so you can look around freely while walking. Recenter from the overlay to set your
-  forward.
-
-For the driver internals see [openxr-driver/README.md](openxr-driver/README.md) and
-
-## What works, what is rough
-
-- Works: connect and sensor decode, speed, body-relative direction (look around freely), the OpenXR
-  layer injecting locomotion into real games, and the in-VR wrist overlay - live tuning, recenter,
-  drag-to-place, a cursor-dot pointer for clicking, and a look-at-wrist show/hide gesture. Cruise
-  mode and per-direction sensitivity too.
-- Rough: the web tuner UI is crude debugging scaffolding, and `dev/` is a pile of capture and
-  one-off debug scripts. Speed feel needs per-user tuning, and it has only been exercised on one
-  unit.
-
-## Layout
-
-```
-katwalk/          the product code
-  core/           the logic: parser (sensor decode), locomotion (speed + direction), fusion (heading + stick)
-  io/             adapters: gamepad, xr_pose (HMD yaw from the layer), driverlink (shared-mem), sleeper
-  daemon.py       the runtime: reads the treadmill, runs the model, feeds the outputs + web tuner
-  overlay.py      the HUD renderer (pure Pillow)
-  overlay_xr.py   the in-VR HUD runner (shared memory to/from the OpenXR layer)
-  config.py       tuning params + named profiles
-  web/            web tuner UI
-openxr-driver/    game injector: OpenXR API-layer (C++) - the one used in practice
-dev/              capture + debug scripts (not needed to run it)
-udev/             HID + uinput access rules
-docs/             hardware, protocol, USB-noise notes (all N=1)
-run               start the daemon + overlay together
-```
-
-## Contributing
-
-Issues and pull requests are welcome, especially:
-- Testing on other C2+ units, firmware versions, and distros, and reporting what matches or does not.
-- Direction and speed tuning across different games.
-- Smoothing off the rough edges.
-
-For a hardware issue, include `lsusb` and your distro. For in-game behavior, say which game and its
-locomotion setting (smooth head-relative vs controller-relative).
-
-## License
-
-GPLv3, see [LICENSE](LICENSE). A few permissively-licensed third-party headers (OpenXR)
-are bundled for a self-contained build, see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+[GPLv3](LICENSE) · [Third-party licenses](THIRD_PARTY_LICENSES.md) · [Changelog](CHANGELOG.md)

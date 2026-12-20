@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""katwalk-linux HUD renderer - the overlay's UI brain (pure Pillow, no VR APIs).
+"""Draw the wrist panel with Pillow.
 
-Draws the wrist panel: DEBUG dashboard (foot pads, heading dial, output stick), SENSORS,
-SETUP (steppers), the calibration screen, and the recenter toast. Consumed by
-katwalk.overlay_xr, which ships the rendered frames to the OpenXR layer over shared memory
-and feeds clicks back into the tab/stepper rectangles defined here.
-
-History: this module once contained a full SteamVR IVROverlay client (OpenVR + GL texture
-upload + laser events). That backend is gone - the OpenXR layer owns display, anchoring and
-input now (docs/OPENXR-HUD-MIGRATION.md). What remains is the renderer, deliberately free of
-VR dependencies so it stays testable headless (see tests/test_overlay.py).
+katwalk.overlay_xr sends each image to the OpenXR layer and handles clicks
+on the controls defined here. See openxr-driver/README.md for the game side.
 """
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
+
+from katwalk.tuning import SPRINT_BUTTONS
 
 try:
     from katwalk import __version__ as VERSION
@@ -23,33 +19,35 @@ except Exception:  # loaded standalone (tests) without the package on the path
 
 W, H = 512, 304  # taller: body + a tab/button row at the bottom
 SPEED_MAX = 8.0  # km/h-ish mapped to full stick (matches katwalk.core.fusion)
-BG = (12, 16, 25, 255)  # panel fill - opaque so the front overlay fully occludes the
-# one being updated behind it (flicker-free double-buffer)
-EDGE = (34, 211, 238, 110)  # cyan border
-CYAN = (34, 211, 238, 255)
-WHITE = (236, 244, 252, 255)
-MUTED = (124, 140, 165, 255)
-GREEN = (52, 211, 153, 255)
-ORANGE = (251, 146, 60, 255)
-IDLE = (108, 122, 146, 255)
-TRACK = (26, 34, 50, 255)  # meter track
-RED = (248, 113, 113, 255)
-PANEL2 = (20, 26, 38, 255)  # inactive tab fill
+# Mirror desktop_ui without loading Qt in the HUD process.
+BG = (17, 20, 16, 255)
+EDGE = (102, 118, 83, 255)
+ACCENT = (217, 248, 91, 255)
+WHITE = (237, 241, 232, 255)
+MUTED = (169, 176, 165, 255)
+GREEN = (220, 248, 120, 255)
+ORANGE = (241, 196, 139, 255)
+IDLE = (137, 147, 133, 255)
+TRACK = (57, 67, 53, 255)
+RED = (255, 192, 175, 255)
+PANEL2 = (37, 43, 34, 255)
 
 # --- bottom tab row (buttons that switch the body view) ---
-VIEWS = ("DEBUG", "SENSORS", "SETUP")
+VIEWS = ("DEBUG", "SENSORS", "SETUP", "PROFILE")
 
 # --- DEBUG dashboard: two foot pads + heading dial + output, in a 4-cell row ---
 PAD_Y0, SQ = 66, 80  # pad top y + square size (px)
 _PAD_CX = (76, 196, 316, 436)  # cell centers: FOOT L, FOOT R, HEADING, OUTPUT
 FOOT_MAX = 1000.0  # raw foot-slip count mapped to a pad edge
-GRID = (34, 42, 60, 255)  # pad crosshair / border colour
-_TAB_Y0, _TAB_Y1 = 252, 294
-_SETUP_LOCK = (300, 50, 488, 90)  # drag lock/unlock toggle (image coords)
-# live param steppers: [-] value [+]  (the ± write to the daemon /set so you tune in-VR)
-_SPD_MINUS, _SPD_PLUS = (300, 98, 344, 134), (444, 98, 488, 134)  # speed multiplier ±
-_DZ_MINUS, _DZ_PLUS = (300, 142, 344, 178), (444, 142, 488, 178)  # deadzone ±
-_DIST_MINUS, _DIST_PLUS = (300, 186, 344, 222), (444, 186, 488, 222)  # hide-distance ±
+GRID = (66, 78, 59, 255)
+_TAB_Y0, _TAB_Y1 = 246, 292
+_RECENTER = (365, _TAB_Y0, 496, _TAB_Y1)
+_SETUP_LOCK = _SPRINT_TOGGLE = (296, 47, 492, 86)
+_SPD_MINUS = _DZ_MINUS = (296, 94, 344, 133)
+_SPD_PLUS = _DZ_PLUS = (444, 94, 492, 133)
+_DIST_MINUS, _DIST_PLUS = (296, 141, 344, 180), (444, 141, 492, 180)
+_BIND_PREV, _BIND_NEXT = (214, 141, 262, 180), (444, 141, 492, 180)
+_REVERT, _SAVE = (260, 194, 371, 235), (381, 194, 492, 235)
 _CALIB_CANCEL = (
     181,
     252,
@@ -59,8 +57,8 @@ _CALIB_CANCEL = (
 
 
 def _tab_rects():
-    n, m, gap = len(VIEWS), 20, 12
-    wt = (W - 2 * m - gap * (n - 1)) / n
+    n, m, gap = len(VIEWS), 16, 7
+    wt = (_RECENTER[0] - m - gap * n) / n
     return [
         (m + i * (wt + gap), _TAB_Y0, m + i * (wt + gap) + wt, _TAB_Y1)
         for i in range(n)
@@ -69,26 +67,19 @@ def _tab_rects():
 
 TABS = _tab_rects()  # (x0, y0, x1, y1) per tab, in image (top-left) coords
 
-_FONT_PATHS = [
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
-]
-
-
 def load_fonts():
     from PIL import ImageFont
 
-    def f(sz):
-        for p in _FONT_PATHS:
-            try:
-                return ImageFont.truetype(p, sz)
-            except OSError:
-                continue
-        return ImageFont.load_default()
+    home = Path(__file__).with_name("fonts")
 
-    return {"hero": f(86), "h2": f(30), "badge": f(23), "body": f(22), "label": f(14)}
+    def display(size):
+        face = ImageFont.truetype(home / "SpaceGrotesk[wght].ttf", size)
+        face.set_variation_by_axes([650])
+        return face
+
+    return {"hero": display(86), "h2": display(30), "badge": display(22),
+            "body": display(22), "nav": display(19), "title": display(17),
+            "label": ImageFont.truetype(home / "IBMPlexMono-Regular.ttf", 15)}
 
 
 def _ctext(d, cx, y, text, font, fill):
@@ -143,8 +134,8 @@ def _heading_dial(d, fonts, cx, heading):
     if heading is not None:
         a = math.radians(heading)
         nx, ny = cx + (r - 9) * math.sin(a), cy - (r - 9) * math.cos(a)
-        d.line([cx, cy, nx, ny], fill=CYAN, width=3)
-        d.ellipse([nx - 4, ny - 4, nx + 4, ny + 4], fill=CYAN)
+        d.line([cx, cy, nx, ny], fill=ACCENT, width=3)
+        d.ellipse([nx - 4, ny - 4, nx + 4, ny + 4], fill=ACCENT)
     d.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=WHITE)
     _ctext(d, cx, PAD_Y0 - 19, "HEADING", fonts["label"], MUTED)
     _ctext(
@@ -218,8 +209,21 @@ def _body_debug(d, fonts, state, locked=False):
         _ctext(d, cx, 206, val, fonts["body"], col)
 
 
+SENSORS = (("direction", "Direction"), ("left", "Left shoe"), ("right", "Right shoe"))
+
+
+def _sensor_rows(state):
+    sensors = state.get("sensors") or {}
+    for key, name in SENSORS:
+        info = sensors.get(key) or {}
+        battery, firmware = info.get("battery"), info.get("fw")
+        level = f"{battery}%" if battery is not None else "-"
+        version = f"v{firmware}" if firmware is not None else "-"
+        yield name, level, version
+
+
 def _body_sensors(d, fonts, state, locked=False):
-    hd, bat = state.get("heading"), state.get("battery")
+    hd = state.get("heading")
     fl, fr = state.get("footL") or [0, 0], state.get("footR") or [0, 0]
     stick = state.get("stick") or [0, 0]
     gl, gr = state.get("groundedL"), state.get("groundedR")
@@ -230,17 +234,18 @@ def _body_sensors(d, fonts, state, locked=False):
         ("Foot L", f"{int(fl[0])} / {int(fl[1])}", GREEN if gl else WHITE),
         ("Foot R", f"{int(fr[0])} / {int(fr[1])}", GREEN if gr else WHITE),
         ("Stick", f"{stick[0]:+.2f}, {stick[1]:+.2f}", WHITE),
-        (
-            "Battery",
-            f"{bat}%  fw V{state.get('fw')}" if bat is not None else "-",
-            WHITE,
-        ),
     ]
-    y = 50
-    for k, v, col in rows:
-        d.text((28, y), k, font=fonts["label"], fill=MUTED)
-        d.text((188, y), str(v), font=fonts["body"], fill=col)
-        y += 33
+    for i, (name, value, color) in enumerate(rows):
+        y = 40 + i * 28
+        d.text((28, y + 5), name, font=fonts["label"], fill=MUTED)
+        d.text((160, y), value, font=fonts["body"], fill=color)
+
+    d.line([20, 183, W - 20, 183], fill=GRID)
+    for i, (name, level, version) in enumerate(_sensor_rows(state)):
+        cx = W * (2 * i + 1) / 6
+        _ctext(d, cx, 189, name, fonts["label"], MUTED)
+        _ctext(d, cx - 17, 208, level, fonts["body"], WHITE)
+        _ctext(d, cx + 42, 213, version, fonts["label"], ACCENT)
 
 
 def _pill(d, fonts, rect, text, col, filled=True):
@@ -252,53 +257,78 @@ def _pill(d, fonts, rect, text, col, filled=True):
         outline=col,
         width=2,
     )
-    _ctext(
-        d,
-        (x0 + x1) / 2,
-        (y0 + y1) / 2 - fonts["badge"].size / 2 + 1,
-        text,
-        fonts["badge"],
-        col,
-    )
+    d.text(((x0 + x1) / 2, (y0 + y1) / 2), text, font=fonts["badge"], fill=col, anchor="mm")
 
 
-def _stepper(d, fonts, label, minus, plus, val):
+def _stepper(d, fonts, label, minus, plus, val, *, choices=False):
     """A '[-] value [+]' row: label left, ± pills right, value centered between them."""
-    d.text((30, minus[1] + 7), label, font=fonts["body"], fill=WHITE)
-    _pill(d, fonts, minus, "–", MUTED, filled=False)
-    _pill(d, fonts, plus, "+", MUTED, filled=False)
-    _ctext(d, (minus[2] + plus[0]) / 2, minus[1] + 5, val, fonts["badge"], WHITE)
+    cy = (minus[1] + minus[3]) / 2
+    d.text((22, cy), label, font=fonts["body"], fill=WHITE, anchor="lm")
+    _pill(d, fonts, minus, "‹" if choices else "–", MUTED, filled=False)
+    _pill(d, fonts, plus, "›" if choices else "+", MUTED, filled=False)
+    d.text(((minus[2] + plus[0]) / 2, cy), val, font=fonts["nav" if choices else "badge"],
+           fill=WHITE, anchor="mm")
+
+
+def _edit_actions(d, fonts, state):
+    dirty = state.get("dirty")
+    if dirty:
+        scopes = []
+        if state.get("profile_dirty"):
+            scopes.append("game" if state.get("game_name") else "profile")
+        if state.get("personal_dirty"):
+            scopes.append("global")
+        text = "Unsaved · " + " + ".join(scopes)
+    elif state.get("game_name"):
+        text = "Using game settings" if state.get("game_customized") else "Using shared settings"
+    else:
+        text = "Using saved profile"
+    d.line([20, 187, 492, 187], fill=GRID)
+    d.text((22, 215), text, font=fonts["title"], fill=ORANGE if dirty else MUTED, anchor="lm")
+    for box, label in ((_REVERT, "Revert"), (_SAVE, "Save")):
+        primary = dirty and box == _SAVE
+        d.rounded_rectangle(box, radius=8, fill=ACCENT if primary else PANEL2,
+                            outline=ACCENT if primary else GRID, width=2)
+        color = (BG if primary else WHITE) if dirty else IDLE
+        d.text(((box[0] + box[2]) / 2, 215), label, font=fonts["nav"],
+               fill=color, anchor="mm")
+
+
+def _body_profile(d, fonts, state, locked=False):
+    p = state.get("params") or {}
+    code = p.get("sprint_button")
+    enabled = bool(code and p.get("sprint_enabled"))
+    d.text((22, 67), "Automatic sprint", font=fonts["body"], fill=WHITE, anchor="lm")
+    color = (GREEN if enabled else MUTED) if code else IDLE
+    _pill(d, fonts, _SPRINT_TOGGLE, "On" if enabled else "Off", color, filled=bool(code))
+    _stepper(d, fonts, "Walking multiplier", _SPD_MINUS, _SPD_PLUS,
+             f"{float(p.get('speed_multiplier', 1.0)):.2f}×")
+    _stepper(d, fonts, "Sprint button", _BIND_PREV, _BIND_NEXT,
+             SPRINT_BUTTONS.get(code, "Choose") if code else "Choose", choices=True)
+    _edit_actions(d, fonts, state)
 
 
 def _body_setup(d, fonts, state, locked=False):
     p = state.get("params") or {}
-    d.text((30, 56), "Drag lock", font=fonts["body"], fill=WHITE)
+    d.text((22, 67), "Drag lock", font=fonts["body"], fill=WHITE, anchor="lm")
     _pill(
         d,
         fonts,
         _SETUP_LOCK,
-        "LOCKED" if locked else "UNLOCKED",
-        ORANGE if locked else GREEN,
+        "Locked" if locked else "Unlocked",
+        GREEN if locked else ORANGE,
     )
+    _stepper(d, fonts, "Filter · all games", _DZ_MINUS, _DZ_PLUS,
+             f"{float(p.get('deadzone', 60)):.0f}")
     _stepper(
         d,
         fonts,
-        "Speed ×",
-        _SPD_MINUS,
-        _SPD_PLUS,
-        f"{float(p.get('speed_multiplier', 1.0)):.2f}",
-    )
-    _stepper(
-        d, fonts, "Deadzone", _DZ_MINUS, _DZ_PLUS, f"{float(p.get('deadzone', 60)):.0f}"
-    )
-    _stepper(
-        d,
-        fonts,
-        "Hide dist",
+        "Hide distance",
         _DIST_MINUS,
         _DIST_PLUS,
         f"{state.get('_dist', DEFAULT_DIST):.2f}m",
     )
+    _edit_actions(d, fonts, state)
 
 
 def _render_calib(d, fonts, c):
@@ -320,30 +350,28 @@ def _render_calib(d, fonts, c):
     _pill(d, fonts, _CALIB_CANCEL, "CANCEL", RED, filled=False)
 
 
-def _draw_tabs(d, fonts, view):
+def _draw_tabs(d, fonts, view, enabled):
     for i, (x0, y0, x1, y1) in enumerate(TABS):
         active = i == view
         d.rounded_rectangle(
             [x0, y0, x1, y1],
-            radius=10,
-            fill=_tint(CYAN) if active else PANEL2,
-            outline=CYAN if active else (40, 50, 70, 255),
+            radius=8,
+            fill=_tint(ACCENT) if active else PANEL2,
+            outline=ACCENT if active else GRID,
             width=2 if active else 1,
         )
-        _ctext(
-            d,
-            (x0 + x1) / 2,
-            (y0 + y1) / 2 - fonts["badge"].size / 2 + 1,
-            VIEWS[i],
-            fonts["badge"],
-            CYAN if active else MUTED,
-        )
+        d.text(((x0 + x1) / 2, (y0 + y1) / 2), VIEWS[i].title(), font=fonts["title"],
+               fill=ACCENT if active else WHITE, anchor="mm")
+    x0, y0, x1, y1 = _RECENTER
+    d.rounded_rectangle(_RECENTER, radius=8, fill=ACCENT if enabled else TRACK)
+    d.text(((x0 + x1) / 2, (y0 + y1) / 2), "Recenter", font=fonts["nav"],
+           fill=BG if enabled else MUTED, anchor="mm")
 
 
-_BODIES = (_body_debug, _body_sensors, _body_setup)
+_BODIES = (_body_debug, _body_sensors, _body_setup, _body_profile)
 
 
-def render(state, fonts, flash=False, view=0, locked=False, calib=None):
+def render(state, fonts, flash=False, view=0, locked=True, calib=None):
     from PIL import Image, ImageDraw
 
     im = Image.new(
@@ -353,25 +381,25 @@ def render(state, fonts, flash=False, view=0, locked=False, calib=None):
     d.rounded_rectangle([1, 1, W - 2, H - 2], radius=24, fill=BG, outline=EDGE, width=2)
 
     # header: brand · connection dot · active profile
-    d.text((24, 15), "katwalk", font=fonts["label"], fill=MUTED)
-    d.text(
-        (24 + d.textlength("katwalk", font=fonts["label"]), 15),
-        "-linux",
-        font=fonts["label"],
-        fill=CYAN,
-    )
-    _bx = 24 + d.textlength("katwalk-linux", font=fonts["label"])
-    d.text((_bx + 6, 15), f"v{VERSION}", font=fonts["label"], fill=(90, 100, 120, 255))
+    d.text((20, 21), "KAT Walk", font=fonts["nav"], fill=WHITE, anchor="lm")
     hr = state.get("hr")
     if hr:
         txt = f"{int(hr)} bpm"
         pw = d.textlength(txt, font=fonts["label"])
-        d.text((W - 24 - pw, 15), txt, font=fonts["label"], fill=WHITE)
+        d.text((W - 24 - pw, 21), txt, font=fonts["label"], fill=WHITE, anchor="lm")
         dotx = W - 24 - pw - 16
     else:
         dotx = W - 32
     d.ellipse([dotx, 16, dotx + 9, 25], fill=GREEN if state.get("connected") else RED)
-    d.line([20, 37, W - 20, 37], fill=(255, 255, 255, 20), width=1)
+    title = state.get("game_name") or state.get("profile_name") or f"v{VERSION}"
+    title = " ".join(title.split())[:128]
+    if d.textlength(title, font=fonts["title"]) > dotx - 136:
+        title = title[:32]
+        while d.textlength(title + "…", font=fonts["title"]) > dotx - 136:
+            title = title[:-1]
+        title += "…"
+    d.text((122, 21), title, font=fonts["title"], fill=MUTED, anchor="lm")
+    d.line([20, 39, W - 20, 39], fill=GRID)
 
     if calib is not None:  # guided calibration capture overrides everything
         _render_calib(d, fonts, calib)
@@ -383,12 +411,14 @@ def render(state, fonts, flash=False, view=0, locked=False, calib=None):
             [(W - tw) / 2 - 28, 104, (W + tw) / 2 + 28, 158], radius=27, fill=GREEN
         )
         _ctext(d, W / 2, 112, "RECENTERED", fonts["h2"], (7, 18, 14, 255))
+    elif state.get("_error"):
+        _ctext(d, W / 2, 120, state["_error"], fonts["body"], RED)
     elif not state.get("connected"):
         _ctext(d, W / 2, 130, state.get("status", "disconnected"), fonts["body"], MUTED)
     else:
         _BODIES[view % len(_BODIES)](d, fonts, state, locked)
 
-    _draw_tabs(d, fonts, view)
+    _draw_tabs(d, fonts, view, state.get("connected") and not flash and not state.get("_error"))
     return im
 
 
@@ -434,6 +464,11 @@ def demo_state(t):
         "groundedR": moving and int(t * 2) % 2 == 1,
         "battery": 82,
         "fw": 5,
+        "sensors": {
+            "direction": {"battery": 82, "fw": 4},
+            "left": {"battery": 90, "fw": 5},
+            "right": {"battery": 85, "fw": 5},
+        },
         "params": {"sprint_threshold": 6.0},
         "recenter_seq": int((t + 4.0) / 10.0),  # flips ~every 10s -> fires the toast
         "hr": round(72 + speed * 7),  # demo heart rate: rises with pace
@@ -441,31 +476,30 @@ def demo_state(t):
 
 
 def _hud_signature(state, flash, view, locked, calib):
-    """Tuple of everything that affects the rendered pixels - re-render only when it changes."""
-    if calib is not None:  # during calibration only the calib screen matters
-        return ("calib", calib["idx"], calib["phase"], int(calib["rem"]))
-    hd = state.get("heading")
-    return (
-        view,
-        bool(locked),
-        state.get("_dist"),
-        bool(state.get("connected")),
-        round(float(state.get("speed", 0) or 0), 1),
-        state.get("moving"),
-        state.get("sprinting"),
-        int(state.get("cadence_spm", 0) or 0),
-        None if hd is None else int(hd),
-        None if state.get("direction") is None else int(state.get("direction")),
-        None if state.get("hmd_yaw") is None else int(state.get("hmd_yaw")),
-        state.get("battery"),
-        state.get("hr"),
-        state.get("status"),
-        bool(flash),
-        tuple(state.get("footL") or ()),
-        tuple(state.get("footR") or ()),
-        state.get("groundedL"),
-        state.get("groundedR"),
-        tuple(round(v, 2) for v in (state.get("stick") or ())),
-        round(float((state.get("params") or {}).get("speed_multiplier", 1) or 1), 2),
-        int(float((state.get("params") or {}).get("deadzone", 0) or 0)),
+    """Only invalidate the frame when the visible view changes."""
+    header = (bool(state.get("connected")), state.get("hr"), state.get("game_name"),
+              state.get("profile_name"), state.get("_error"))
+    if calib is not None:
+        return header, "calib", tuple(calib.items())
+    if flash:
+        return header, view, "recenter"
+    if not state.get("connected"):
+        return header, view, state.get("status")
+    if VIEWS[view] in ("SETUP", "PROFILE"):
+        params = state.get("params") or {}
+        changes = (state.get("dirty"), state.get("personal_dirty"),
+                   state.get("profile_dirty"), state.get("game_customized"))
+        if VIEWS[view] == "PROFILE":
+            return (header, view, changes, params.get("speed_multiplier"),
+                    params.get("sprint_enabled"), params.get("sprint_button"))
+        return header, view, changes, locked, state.get("_dist"), params.get("deadzone")
+    readings = (
+        tuple(state.get("footL") or ()), tuple(state.get("footR") or ()),
+        state.get("groundedL"), state.get("groundedR"), tuple(state.get("stick") or ()),
     )
+    heading = state.get("heading")
+    if VIEWS[view] == "SENSORS":
+        return (header, view, readings, None if heading is None else round(heading),
+                state.get("cadence_spm"), tuple(_sensor_rows(state)))
+    return (header, view, readings, heading, state.get("direction"), state.get("hmd_yaw"),
+            round(float(state.get("speed") or 0), 1), _accent(state))

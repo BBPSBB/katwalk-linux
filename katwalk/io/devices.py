@@ -1,16 +1,11 @@
-"""Discover the KATVR treadmill's HID devices by ROLE, not by a hardcoded product id.
-
-Different C2 variants use different USB product ids (this author's C2+ receiver is 3f12, the
-C2 core is 3f37, the C2+ shows 2f37, ...), but the kernel's HID_NAME always carries the role
-word - "receiver", "position" (the seat/base), or "armband" - so we match on that instead.
-A saved selection from `python -m katwalk.configure` can pin a specific device by serial to
-override detection (useful with several units attached or an oddly-named variant).
-"""
+"""Recognize KAT devices by name or product ID and remember unidentified parts."""
 
 from __future__ import annotations
 
 import glob
 import json
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,9 +45,10 @@ def scan() -> list[HidDevice]:
     for n in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
         ue = _uevent(n)
         hid_id = ue.get("HID_ID", "").upper()  # 0003:0000C4F4:00003F12
-        if VID not in hid_id:
+        fields = hid_id.split(":")
+        if len(fields) != 3 or fields[1].lstrip("0") != VID:
             continue
-        pid = hid_id.split(":")[-1][-4:] if ":" in hid_id else ""
+        pid = fields[2][-4:]
         name = ue.get("HID_NAME", "")
         low = name.lower()
         role = next((r for r, kw in ROLE_KEYWORD.items() if kw in low), None)
@@ -79,28 +75,57 @@ def c4f4_usb_nodes() -> list[str]:
     return nodes
 
 
-def load_config() -> dict:
+def load_config(*, strict=False) -> dict:
     try:
-        return json.loads(CONFIG.read_text())
+        config = json.loads(CONFIG.read_text())
+        if not isinstance(config, dict) or any(
+            not isinstance(config.get(role, {}), dict) for role in ROLE_KEYWORD
+        ):
+            raise ValueError
+        return config
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError):
+        if strict:
+            raise ValueError(f"Could not read {CONFIG}. Check the file before saving.") from None
         return {}
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(cfg, indent=2) + "\n")
+    target = CONFIG.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / "device.json"
+        staged.write_text(json.dumps(cfg, indent=2) + "\n")
+        os.replace(staged, target)
+
+
+def unknown(device: HidDevice) -> bool:
+    return device.role is None and device.pid not in LEGACY_PID.values()
+
+
+def manual_match(entry: dict, devs: list[HidDevice]) -> HidDevice | None:
+    """Only use a desktop assignment if the hardware still identifies one unknown part."""
+    if entry.get("serial"):
+        matches = [d for d in devs if d.serial == entry["serial"]]
+    elif entry.get("pid") and entry.get("name"):
+        matches = [d for d in devs if (d.pid, d.name) == (entry["pid"], entry["name"])]
+    else:
+        return None
+    if len(matches) == 1 and unknown(matches[0]) and matches[0].serial == entry.get("serial"):
+        return matches[0]
+    return None
 
 
 def resolve(
     role: str, devs: list[HidDevice] | None = None, cfg: dict | None = None
 ) -> HidDevice | None:
-    """Resolve a role to a device: a pinned serial (saved config) wins, then the HID_NAME role
-    keyword (variant-agnostic), then the legacy hardcoded pid. None if nothing matches.
-    """
+    """Preserve existing serial pins. Desktop choices fill gaps in automatic detection."""
     devs = scan() if devs is None else devs
     cfg = load_config() if cfg is None else cfg
-    pinned = (cfg.get(role) or {}).get("serial")
-    if pinned:
+    entry = cfg.get(role) or {}
+    pinned = entry.get("serial")
+    if pinned and not entry.get("manual"):
         for d in devs:
             if d.serial == pinned:
                 return d
@@ -110,4 +135,6 @@ def resolve(
     for d in devs:
         if d.pid == LEGACY_PID.get(role):
             return d
+    if entry.get("manual"):
+        return manual_match(entry, devs)
     return None

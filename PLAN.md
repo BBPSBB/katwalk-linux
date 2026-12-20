@@ -1,73 +1,29 @@
-# katwalk-linux - plan and roadmap
+# KAT Walk roadmap
 
-Native Linux locomotion for the KAT Walk C2+ ("plusE") VR treadmill: read the sensors directly,
-turn walking into a thumbstick, and drive OpenXR games on Linux. No Wine, no Windows, no
-KAT Gateway.
+You can [set up the treadmill](README.md#quick-start), [calibrate in VR](docs/PLAY.md#calibrate-in-vr)
+and [save settings for each game](docs/PLAY.md#game-profiles) from the app.
+The biggest gap is testing. So far, physical tests cover one C2+ (plusE)
+on Bazzite with a Quest and WiVRn.
 
-This started as a phased plan (recon, decode the protocol, fusion, output, native driver). Those
-phases are done. What follows is where things actually stand and what is left.
+## What needs testing
 
-## Where it is now
+| Try this | What to look for |
+| --- | --- |
+| Start a session after the treadmill has been asleep. | Does Live show both shoes and your direction? If a sensor drops out, does your character stop until it wakes up? |
+| Walk straight, then look left and right. | Do you stay on course? Does the waist ring follow small turns, or does the belt slip? |
+| Walk slowly, then briskly. Run a few steps on the practice track. | Do small steps move you? Does the track switch to sprinting only when you run? |
+| Try a game with smooth movement. | Does Live show its name? Can you recenter from your wrist? If you enabled sprint, does the game respond to the button you chose? |
+| Compare the distance in History with a walk of known length. | How close is the estimate? We still need measurements from different people to check the scale. |
 
-The whole pipeline works end to end. The feel is still rough, see the README status.
+When reporting a problem, include your Linux distribution, headset, VR
+software, launcher and game. Tell us what you did, what you expected and
+what **Live** or **Setup** showed. For detection problems, include the
+device name and USB product ID if available. Leave out serial numbers and
+personal activity data.
 
-- **Sensor decode.** The USB HID protocol was worked out by watching the traffic on one unit. The
-  receiver device (`3f12`) is the aggregator: it carries the body heading quaternion and both
-  feet. `katwalk/core/parser.py` decodes the 32-byte frames (body quaternion, per-foot optical
-  slip, battery, firmware). Connect, keepalive, and clean sleep-on-exit are all worked out
-  (`docs/PLUSE-PROTOCOL.md`).
-- **Locomotion model** (`katwalk/core/locomotion.py`). Speed is the grounded foot's optical slip
-  velocity, low-pass smoothed. It is not step-cadence based; cadence is tracked separately for run
-  detection. Direction is body relative: you move where your body faces and can look around while
-  walking. Also has per-direction sensitivity, a linear-vs-constant speed mode, and an optional
-  cruise (auto-walk).
-- **Head decoupling** (`katwalk/core/fusion.py`). HMD yaw is read from the OpenXR layer (over
-  shared memory) and subtracted, so
-  movement follows your body instead of your gaze. Validated in a real game: recenter facing
-  forward, then look anywhere and walking still goes where your body points.
-- **Outputs.** An OpenXR API-layer driver (`openxr-driver/`) fed by the daemon over shared memory,
-  plus a uinput virtual gamepad as an alternative path. (An experimental OpenVR treadmill-role
-  driver existed early on and was removed - one maintained path.)
-- **Daemon** (`katwalk/daemon.py`). Reads the device over hidraw, runs the model, feeds the
-  outputs, and serves the web tuner. Tuned params persist to a config file with named profiles.
-- **In-VR overlay** (`katwalk/overlay_xr.py` + the layer). A wrist HUD with the foot-sensor pads,
-  body heading, the final stick output, live tuning, drag-to-place, and recenter.
+## Before a release
 
-The code is organized as: `katwalk/core/` (the logic: parsing, the model, fusion), `katwalk/io/`
-(device and output adapters), `katwalk/daemon.py` and `katwalk/overlay_xr.py` (the two apps),
-`openxr-driver/` (the C++ layer), and `dev/` (capture and debug scripts). `./run` starts the
-daemon and overlay together.
-
-## What is left
-
-Near term, the things that make it actually good:
-- Speed and feel calibration that is not per-user guesswork.
-- Tidy up the crude web tuner UI (it is debugging scaffolding right now).
-- Wider hardware testing. Everything so far is N=1 (one unit, one machine). Other units, firmware
-  versions, and distros need checking.
-- Confirm the body-relative direction holds up across more games (only tested in one so far).
-
-Later, the nice-to-haves:
-- Haptics: the vibration command (`0xA1`) is known and could be wired up for feedback.
-- LED brightness control: the command to drive it has not been found yet.
-- Armband input.
-- Per-user gait calibration: watch a few seconds of walking a straight line and learn each
-  foot's slip-angle bias (people do not slide their feet perfectly parallel, some swipe at an
-  angle), then correct it so walking straight moves you forward instead of drifting off at an
-  angle. This is the real "calibration" - it replaces manual tuning and the current capture
-  tool (`/capture`), which only records labeled movements for offline analysis. Bigger change,
-  planned for later.
-- Package as a systemd user service with proper install and uninstall.
-
-## Known open problems
-
-- Body-relative direction is validated in one game (head-relative locomotion). Games that handle
-  locomotion differently (controller-relative) may need a different mapping; not tested yet.
-- The waist sensor sits on a loose belt and under-rotates on small turns, so the body heading is
-  not a perfect measure of actual body yaw.
-
-## How to help
-
-If you have a C2+ and a Linux VR setup, the most useful thing is testing on your hardware and
-reporting what matches and what does not (include `lsusb` and your distro). Direction and speed
-tuning across games is the other big one. See the README for how to run it.
+- Test a prebuilt OpenXR layer across Linux distributions and Proton
+  games so players can skip installing build tools.
+- Measure how much time the graphics card spends drawing the wrist panel
+  before changing how the game waits for each frame.

@@ -4,6 +4,14 @@ katwalk-linux is licensed under the GPL-3.0 (see [LICENSE](LICENSE)). It bundles
 third-party header files, each under its own permissive license, so the driver and the OpenXR
 layer build without fetching an SDK. Only the headers actually needed to compile are kept.
 
+## Desktop fonts
+
+The desktop app bundles [Space Grotesk](https://github.com/google/fonts/tree/main/ofl/spacegrotesk)
+and [IBM Plex Mono](https://github.com/google/fonts/tree/main/ofl/ibmplexmono) from Google Fonts.
+Their copyright notices and SIL Open Font Licenses are included with the fonts in
+[spacegrotesk-OFL.txt](katwalk/fonts/spacegrotesk-OFL.txt) and
+[ibmplexmono-OFL.txt](katwalk/fonts/ibmplexmono-OFL.txt).
+
 ## OpenXR headers
 
 `openxr-driver/openxr/headers/openxr.h`, `openxr_loader_negotiation.h`, `openxr_platform.h`,

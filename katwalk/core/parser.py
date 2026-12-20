@@ -4,7 +4,7 @@ CONFIRMED against two live Windows captures (2026-06-23, see
 docs/PLUSE-PROTOCOL.md). This unit is the "plusE" revision (VID c4f4, three
 USB devices behind a hub):
 
-    bf12 = position   (foot ground-contact; base/desktop position)
+    bf12 = position   (seat / Vehicle Hub)
     3f12 = receiver   (body IMU + both feet)   <- the main stream
     bf13 = armband    (heart rate + battery)
 
@@ -49,12 +49,12 @@ FOOT_MODE_POSITION = 0x01
 class SensorFrame:
     type: int | None
     subtype: int | None
-    kind: str  # body|foot_left|foot_right|contact|armband|other|invalid
+    kind: str  # body|foot_left|foot_right|seat|armband|other|invalid
     quat: (
         tuple[float, float, float, float] | None
     )  # body orientation (w,x,y,z), assumed order
     foot: tuple[int, int] | None  # (x, y) signed int16: x=strafe, +y=walk forward
-    contact: bool | None  # foot on ground (position device)
+    contact: bool | None  # seat switch closed (up) or open (down)
     heart_rate: int | None  # bpm (armband)
     battery: int | None  # percent
     firmware: int | None  # firmware major version (e.g. 3,4,5)
@@ -113,14 +113,20 @@ def parse(buf: bytes) -> SensorFrame:
         f.battery = buf[10]
         f.firmware = buf[11]
 
+    elif ftype == 0x40 and len(buf) != 32:
+        return _blank(buf)
+
     elif ftype == 0x40 and off3 == 0x00:  # armband
-        f.kind, f.battery, f.heart_rate = "armband", buf[7], buf[9]
+        f.kind = "armband"
+        f.battery = buf[7] if buf[7] <= 100 else None
+        f.heart_rate = buf[9] or None
 
     elif ftype == 0x40 and off3 == 0x05:  # Vehicle Hub / seat (dev24 bf12)
-        # CONFIRMED via seat-only capture: dev24 is the seat, not foot-contact.
-        # off9 = seat connected/active bit.
+        # Byte 9 follows the seat through both positions, including wake events.
+        if buf[7] not in (0x00, 0x02) or buf[9] not in (0, 1):
+            return _blank(buf)
         f.kind, f.contact = "seat", bool(buf[9])
-        if buf[7] == 0x02:  # status frame: off8 = battery RAW
+        if buf[7] == 0x02 and buf[8]:  # status frame: off8 = battery RAW
             # raw tracks battery: 156->54%, 180->60% (2-point linear fit).
             # app applies its own raw->% curve; this is a local approximation.
             f.battery = round(buf[8] / 4 + 15)
